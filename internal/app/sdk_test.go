@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	observeflow "github.com/ObserveFlow/observeflow-go"
@@ -40,12 +41,24 @@ func TestSDKEndToEnd(t *testing.T) {
 		defer observeflow.AutoNotify()
 		panic("worker crashed")
 	}()
+	// Fields over the service's limits are trimmed by the SDK instead of
+	// getting the whole event rejected.
+	tooMany := observeflow.Fields{"": "empty key", strings.Repeat("k", 200): "long key"}
+	for i := range 150 {
+		tooMany[fmt.Sprintf("field_%03d", i)] = i
+	}
+	if err := observeflow.Error(errors.New("too many fields"), tooMany); err != nil {
+		t.Fatalf("Error with too many fields: %v", err)
+	}
 
 	events := b.Events()
-	if len(events) != 3 {
-		t.Fatalf("stored %d events, want 3", len(events))
+	if len(events) != 4 {
+		t.Fatalf("stored %d events, want 4", len(events))
 	}
-	notified, info, crashed := events[0], events[1], events[2]
+	notified, info, crashed, trimmed := events[0], events[1], events[2], events[3]
+	if trimmed.Message != "too many fields" || len(trimmed.Attributes) != 100 {
+		t.Errorf("trimmed event has message %q and %d attributes, want 100", trimmed.Message, len(trimmed.Attributes))
+	}
 
 	if notified.Project != "booking" || notified.Source.Service != "booking-api" || notified.Source.Environment != "staging" ||
 		notified.Source.SDKName != "observeflow-go" || notified.Source.AppVersion != "1.4.2" {
@@ -69,7 +82,7 @@ func TestSDKEndToEnd(t *testing.T) {
 	if crashed.Severity != event.SeverityError || !crashed.Unhandled || crashed.ErrorType != "panic" || crashed.Message != "worker crashed" {
 		t.Errorf("AutoNotify event = %+v", crashed)
 	}
-	if got := observeflow.Stats(); got.Sent != 3 || got.Failed != 0 || got.Dropped != 0 || got.Rejected != 0 {
+	if got := observeflow.Stats(); got.Sent != 4 || got.Failed != 0 || got.Dropped != 0 || got.Rejected != 0 {
 		t.Errorf("SDK stats = %+v", got)
 	}
 }
