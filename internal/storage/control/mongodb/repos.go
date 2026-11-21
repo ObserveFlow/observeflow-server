@@ -200,6 +200,11 @@ func (r sessions) Get(ctx context.Context, hash string, at time.Time) (control.S
 	return doc.record(), err
 }
 
+func (r sessions) ListByUser(ctx context.Context, userID control.ID, at time.Time) ([]control.Session, error) {
+	return findAll(ctx, r.s.c(collSessions), d("user_id", userID, "expires_at", d("$gt", at.UTC())),
+		options.Find().SetSort(d("created_at", 1, "_id", 1)), sessionDoc.record)
+}
+
 func (r sessions) Touch(ctx context.Context, hash string, seen, expires time.Time) error {
 	res, err := r.s.c(collSessions).UpdateOne(ctx, byID(hash), set(d("last_seen_at", seen.UTC(), "expires_at", expires.UTC())))
 	if err == nil && res.MatchedCount == 0 {

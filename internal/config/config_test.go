@@ -10,6 +10,7 @@ import (
 const devKeyHash = "7e9f8fd111802be56c379d597842e29b2cebd35ff2133d431a49fa556a18704e"
 
 func TestShippedConfigsAreValid(t *testing.T) {
+	t.Setenv("OBSERVEFLOW_SMTP_PASSWORD", "test") // referenced by the example
 	for _, path := range []string{"../../deploy/config.dev.json", "../../deploy/config.example.json"} {
 		if _, err := Load(path); err != nil {
 			t.Errorf("Load(%s): %v", path, err)
@@ -97,6 +98,13 @@ func TestValidate(t *testing.T) {
 		{"zero key cache ttl", func(c *Config) { c.Auth.KeyCacheTTL = 0 }, "auth.key_cache_ttl"},
 		{"absolute below idle", func(c *Config) { c.Auth.SessionAbsoluteTimeout = Duration(time.Minute) }, "session_absolute_timeout"},
 		{"zero audit retention", func(c *Config) { c.Auth.AuditRetentionDays = 0 }, "audit_retention_days"},
+		{"public url with path", func(c *Config) { c.Management.PublicURL = "https://x.example.com/dash" }, "management.public_url"},
+		{"bad allowed origin", func(c *Config) { c.Management.AllowedOrigins = []string{"x.example.com"} }, "management.allowed_origins[0]"},
+		{"bad trusted proxy", func(c *Config) { c.Management.TrustedProxies = []string{"proxy"} }, "management.trusted_proxies[0]"},
+		{"same listen address", func(c *Config) { c.Management.ListenAddress = c.Server.ListenAddress }, "management.listen_address"},
+		{"smtp without host", func(c *Config) { c.Mail.SMTP = &SMTP{Port: 25, From: "a@example.com"} }, "mail.smtp.host"},
+		{"smtp bad from", func(c *Config) { c.Mail.SMTP = &SMTP{Host: "h", Port: 25, From: "nobody"} }, "mail.smtp.from"},
+		{"insecure smtp in production", func(c *Config) { c.Mail.SMTP = &SMTP{Host: "h", Port: 25, From: "a@example.com", InsecureTLS: true} }, "insecure_tls"},
 		{"bad environment", func(c *Config) { c.Environment = "prod env" }, "environment"},
 		{"zero timeout", func(c *Config) { c.Server.ShutdownTimeout = 0 }, "shutdown_timeout"},
 		{"zero limit", func(c *Config) { c.Limits.MaxInFlightRequests = 0 }, "max_in_flight_requests"},

@@ -48,7 +48,7 @@ func TestIngestWithControlPlaneKeys(t *testing.T) {
 	store := controlmemory.New()
 	apiKey, key := controlKey(t, store)
 	b := newTestBackend()
-	a, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: b, Control: store})
+	a, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: b, Control: store}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,5 +94,32 @@ func TestIngestWithControlPlaneKeys(t *testing.T) {
 	}
 	if got.LastUsedAt.IsZero() {
 		t.Error("last use was not recorded at shutdown")
+	}
+}
+
+func TestSeparateManagementListener(t *testing.T) {
+	cfg, _ := testConfig(t)
+	cfg.Management.ListenAddress = "127.0.0.1:0"
+	a, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: newTestBackend(), Control: controlmemory.New()}, Options{Version: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve(t, a)
+	get := func(addr string) int {
+		res, err := http.Get("http://" + addr + "/api/v1/system/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	if a.ManagementAddr().String() == a.Addr().String() {
+		t.Fatal("management API did not get its own listener")
+	}
+	if code := get(a.ManagementAddr().String()); code != http.StatusOK {
+		t.Errorf("management listener /api/v1/system/status = %d", code)
+	}
+	if code := get(a.Addr().String()); code != http.StatusNotFound {
+		t.Errorf("ingestion listener serves the management API: %d", code)
 	}
 }

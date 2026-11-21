@@ -29,6 +29,8 @@ type Admin struct {
 	// same slug exists (import-config-keys may have created it), the
 	// administrator becomes its owner instead of creating another.
 	OrgName string
+	// IP is recorded in the audit log when known (the HTTP setup endpoint).
+	IP string
 }
 
 // AdminResult says what BootstrapAdmin created.
@@ -134,7 +136,7 @@ func BootstrapAdmin(ctx context.Context, store control.Store, a Admin, now time.
 		}
 		return tx.Audit().Append(ctx, control.AuditEntry{
 			ID: control.NewID(), OrgID: org.ID, ActorID: res.User.ID, ActorName: res.User.Name,
-			Action: "instance.initialized", TargetType: "user", TargetID: res.User.ID, TargetLabel: res.User.Email, CreatedAt: now,
+			Action: "instance.initialized", TargetType: "user", TargetID: res.User.ID, TargetLabel: res.User.Email, IP: a.IP, CreatedAt: now,
 		})
 	})
 	return res, err

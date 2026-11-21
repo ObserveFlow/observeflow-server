@@ -68,6 +68,23 @@
     "session_absolute_timeout": "720h",
     "audit_retention_days": 365
   },
+  "management": {
+    "listen_address": "",
+    "public_url": "https://observeflow.example.com",
+    "allowed_origins": [],
+    "ui_dir": "/usr/share/observeflow/ui",
+    "trusted_proxies": []
+  },
+  "mail": {
+    "smtp": {
+      "host": "smtp.example.com",
+      "port": 587,
+      "username": "observeflow",
+      "password": "${OBSERVEFLOW_SMTP_PASSWORD}",
+      "from": "ObserveFlow <observeflow@example.com>",
+      "insecure_tls": false
+    }
+  },
   "log": {
     "level": "info"
   }

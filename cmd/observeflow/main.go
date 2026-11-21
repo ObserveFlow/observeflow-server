@@ -106,7 +106,7 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	a, err := app.New(ctx, cfg, logger, app.Options{NoMigrate: *noMigrate})
+	a, err := app.New(ctx, cfg, logger, app.Options{NoMigrate: *noMigrate, Version: version})
 	if err != nil {
 		logger.Error("startup failed", "error", err)
 		return 1

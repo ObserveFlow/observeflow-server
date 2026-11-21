@@ -388,6 +388,25 @@ func (r sessions) Get(_ context.Context, hash string, at time.Time) (control.Ses
 	return out, err
 }
 
+func (r sessions) ListByUser(_ context.Context, userID control.ID, at time.Time) ([]control.Session, error) {
+	var out []control.Session
+	err := r.s.do(func(st *state) error {
+		for _, ss := range st.sessions {
+			if ss.UserID == userID && ss.ExpiresAt.After(at) {
+				out = append(out, ss)
+			}
+		}
+		slices.SortFunc(out, func(a, b control.Session) int {
+			if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.TokenHash, b.TokenHash)
+		})
+		return nil
+	})
+	return out, err
+}
+
 func (r sessions) Touch(_ context.Context, hash string, seen, expires time.Time) error {
 	return r.s.do(func(st *state) error {
 		ss, ok := st.sessions[hash]

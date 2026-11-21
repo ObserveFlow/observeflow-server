@@ -9,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/mail"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -32,15 +35,17 @@ const (
 type Config struct {
 	// Environment of the observeflow service itself, not of the services that
 	// report to it. "production" forbids plaintext and the devlog storage.
-	Environment string    `json:"environment"`
-	Server      Server    `json:"server"`
-	Limits      Limits    `json:"limits"`
-	RateLimit   RateLimit `json:"rate_limit"`
-	Redaction   Redaction `json:"redaction"`
-	APIKeys     []APIKey  `json:"api_keys"`
-	Storage     Storage   `json:"storage"`
-	Auth        Auth      `json:"auth"`
-	Log         Log       `json:"log"`
+	Environment string     `json:"environment"`
+	Server      Server     `json:"server"`
+	Limits      Limits     `json:"limits"`
+	RateLimit   RateLimit  `json:"rate_limit"`
+	Redaction   Redaction  `json:"redaction"`
+	APIKeys     []APIKey   `json:"api_keys"`
+	Storage     Storage    `json:"storage"`
+	Auth        Auth       `json:"auth"`
+	Management  Management `json:"management"`
+	Mail        Mail       `json:"mail"`
+	Log         Log        `json:"log"`
 
 	// Warnings lists deprecated settings found by Parse. They still work.
 	Warnings []string `json:"-"`
@@ -232,6 +237,43 @@ type Auth struct {
 	SessionAbsoluteTimeout Duration `json:"session_absolute_timeout"`
 	// AuditRetentionDays is how long audit log entries are kept.
 	AuditRetentionDays int `json:"audit_retention_days"`
+}
+
+// Management configures the dashboard's REST API (/api/v1).
+type Management struct {
+	// ListenAddress serves the management API (and the UI) on its own
+	// address, so ingestion can be exposed more widely than management. Empty
+	// serves both on server.listen_address.
+	ListenAddress string `json:"listen_address"`
+	// PublicURL is the dashboard's address, used in links sent by email, such
+	// as "https://observeflow.example.com". Empty uses the address each
+	// request came in on.
+	PublicURL string `json:"public_url"`
+	// AllowedOrigins may call the API from a browser in addition to the
+	// server's own origin, for a dashboard hosted elsewhere.
+	AllowedOrigins []string `json:"allowed_origins"`
+	// UIDir is a built observeflow-ui (its dist directory) to serve at "/".
+	UIDir string `json:"ui_dir"`
+	// TrustedProxies are the addresses (IPs or CIDRs) whose X-Forwarded-For
+	// and X-Forwarded-Proto headers are believed, for rate limits and audit.
+	TrustedProxies []string `json:"trusted_proxies"`
+}
+
+// Mail configures outgoing email. Without SMTP, messages (and their links)
+// are written to the log, and admins share invitation links themselves.
+type Mail struct {
+	SMTP *SMTP `json:"smtp"`
+}
+
+type SMTP struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	// From is the sender, such as "ObserveFlow <observeflow@example.com>".
+	From string `json:"from"`
+	// InsecureTLS skips STARTTLS, for a local test relay. Refused in production.
+	InsecureTLS bool `json:"insecure_tls"`
 }
 
 type Log struct {
@@ -493,6 +535,32 @@ func (c *Config) Validate() error {
 		default:
 			errs = append(errs, fmt.Errorf("storage.control.type must be %q or %q", StorageMongoDB, StorageMemory))
 		}
+	}
+
+	m := c.Management
+	if m.PublicURL != "" {
+		u, err := url.Parse(m.PublicURL)
+		check(err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && (u.Path == "" || u.Path == "/") && u.RawQuery == "",
+			"management.public_url must be an address such as https://observeflow.example.com, without a path")
+	}
+	for i, o := range m.AllowedOrigins {
+		u, err := url.Parse(o)
+		check(err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.Path == "" && u.RawQuery == "",
+			"management.allowed_origins[%d] must be an origin such as https://dashboard.example.com", i)
+	}
+	for i, p := range m.TrustedProxies {
+		_, _, errCIDR := net.ParseCIDR(p)
+		check(errCIDR == nil || net.ParseIP(p) != nil, "management.trusted_proxies[%d] must be an IP address or CIDR", i)
+	}
+	if m.ListenAddress != "" && !strings.HasSuffix(m.ListenAddress, ":0") {
+		check(m.ListenAddress != c.Server.ListenAddress, "management.listen_address must differ from server.listen_address (leave it empty to share it)")
+	}
+	if s := c.Mail.SMTP; s != nil {
+		check(s.Host != "", "mail.smtp.host is required")
+		check(s.Port > 0 && s.Port < 65536, "mail.smtp.port must be 1 to 65535")
+		_, err := mail.ParseAddress(s.From)
+		check(err == nil, "mail.smtp.from must be an address such as ObserveFlow <observeflow@example.com>")
+		check(!(production && s.InsecureTLS), "mail.smtp.insecure_tls is not allowed when environment is %q", Production)
 	}
 
 	a := c.Auth

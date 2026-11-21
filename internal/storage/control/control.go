@@ -81,6 +81,8 @@ type Sessions interface {
 	// Get returns ErrNotFound for unknown sessions and for sessions that
 	// expired at or before now.
 	Get(ctx context.Context, tokenHash string, now time.Time) (Session, error)
+	// ListByUser returns the user's sessions that expire after now, oldest first.
+	ListByUser(ctx context.Context, userID ID, now time.Time) ([]Session, error)
 	// Touch records activity and moves the expiry.
 	Touch(ctx context.Context, tokenHash string, seen, expires time.Time) error
 	Delete(ctx context.Context, tokenHash string) error

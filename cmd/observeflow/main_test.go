@@ -31,6 +31,7 @@ func TestVersionAndUsage(t *testing.T) {
 }
 
 func TestCheckConfig(t *testing.T) {
+	t.Setenv("OBSERVEFLOW_SMTP_PASSWORD", "test") // referenced by the example
 	code, out, errOut := runCmd("check-config", "-config", "../../deploy/config.example.json")
 	if code != 0 || !strings.Contains(out, "is valid") {
 		t.Errorf("example config: %d %q %q", code, out, errOut)

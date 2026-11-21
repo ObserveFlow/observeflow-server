@@ -94,7 +94,13 @@ The file can contain the MongoDB password. Make it readable only by the service,
 | `storage.control.mongodb.write_concern` | `majority` | |
 | `storage.control.mongodb.connect_timeout` / `.max_pool_size` | `10s` / `50` | Used only when the control plane has its own URI |
 | `auth.key_cache_ttl` | `30s` | How long a looked-up API key is trusted without reading the control plane again, so how long a revoked key can keep working on each instance. While the control plane is unreachable, keys seen recently keep working for up to 10 more minutes; unseen keys get 503. |
-| `auth.session_idle_timeout` / `.session_absolute_timeout` | `12h` / `720h` | Dashboard sign-in sessions. Used once the management API ships. |
+| `auth.session_idle_timeout` / `.session_absolute_timeout` | `12h` / `720h` | Dashboard sign-in sessions. A session ends after this much inactivity, or this long after sign-in, whichever comes first. |
+| `management.listen_address` | empty (shares `server.listen_address`) | Serve the management API and the dashboard on their own address, so ingestion can be exposed more widely than management |
+| `management.public_url` | empty (the request's own address) | The dashboard's address, such as `https://observeflow.example.com`, used in emailed links. Set it behind a proxy. |
+| `management.allowed_origins[]` | none | Extra browser origins allowed to call the API, for a dashboard hosted elsewhere. The server's own origin is always allowed. |
+| `management.ui_dir` | empty | A built `observeflow-ui` (`VITE_API_MODE=http npm run build`, its `dist` directory) to serve at `/` |
+| `management.trusted_proxies[]` | none | IPs or CIDRs whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed, for rate limits and the audit log |
+| `mail.smtp` | none | Outgoing email: `{host, port, username, password, from, insecure_tls}`. Without it, emails (with their links) go to the log, and the dashboard shows invitation links for admins to share. Public sign-up needs it. `insecure_tls` skips STARTTLS and is refused in production. |
 | `auth.audit_retention_days` | `365` | How long audit log entries are kept |
 | `log.level` | `info` | `debug`, `info`, `warn` or `error` |
 
@@ -107,6 +113,18 @@ observeflow check-config -config /etc/observeflow/config.json
 The service reads its configuration only at startup. Restart it to apply changes.
 
 **Configs written for v1** put the telemetry settings directly under `storage` (`storage.type`, `storage.mongodb`, `storage.retention_days`). They still work and mean the same as the `storage.telemetry` fields, but `serve` logs a deprecation warning and `check-config` prints one. Move them under `storage.telemetry`.
+
+## Management API and dashboard
+
+When a control plane is configured (always, unless you remove it), the service also serves the management API under `/api/v1`. That covers setup, sign-in, organizations, members, invitations, projects, services, environments, API keys, alert rules, destinations, issue state and the audit log.
+
+- **Reference:** [openapi.json](openapi.json), also served at `GET /api/v1/openapi.json`. Each operation lists its minimum role as `x-min-role`. The design is in [management_api.md](management_api.md).
+- **First run:** open the dashboard and create the first administrator, or run `observeflow bootstrap-admin`. Until then, sign-up answers `409 not_initialized` and there is no one to sign in as.
+- **Dashboard:** set `management.ui_dir` to serve the UI from the same origin, with no proxy needed. Assets under `/assets/` are cached for a year; other paths fall back to `index.html`.
+- **Sign-in sessions:** HTTP-only cookies (`__Host-of_session` with TLS). Sign-in is rate limited to 10 attempts a minute per IP and 5 per email.
+- **Without SMTP:** verification and reset links are written to the log, and creating an invitation returns its link to the admin.
+- **Telemetry views** (logs, errors, traces, metrics, overview) answer `501` for now: events are stored, but not queried yet.
+- **Logging:** each request is logged at `debug` with its request ID, user and IP. 5xx responses are logged at `error`, except 501.
 
 ## Moving keys to the control plane
 

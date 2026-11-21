@@ -25,7 +25,10 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 	"github.com/ObserveFlow/observeflow-server/internal/config"
 	"github.com/ObserveFlow/observeflow-server/internal/event"
+	"github.com/ObserveFlow/observeflow-server/internal/httpapi"
 	"github.com/ObserveFlow/observeflow-server/internal/ingest"
+	"github.com/ObserveFlow/observeflow-server/internal/mail"
+	"github.com/ObserveFlow/observeflow-server/internal/manage"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/factory"
 )
 
@@ -50,7 +53,11 @@ type App struct {
 	keys     *auth.KeyCache
 	listener net.Listener
 	server   *http.Server
-	ready    atomic.Bool
+	// mgmt serves the management API and UI when management.listen_address
+	// gives them their own address; nil otherwise.
+	mgmt         *http.Server
+	mgmtListener net.Listener
+	ready        atomic.Bool
 
 	// stopFlusher ends the key cache's flusher, which then writes once more
 	// and closes flusherDone.
@@ -62,6 +69,8 @@ type App struct {
 type Options struct {
 	// NoMigrate opens the control plane without changing its schema.
 	NoMigrate bool
+	// Version is reported by the management API's status endpoint.
+	Version string
 }
 
 // New opens storage and starts listening. Requests are not served until
@@ -74,7 +83,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts Opti
 	if err != nil {
 		return nil, err
 	}
-	a, err := build(cfg, logger, stores)
+	a, err := build(cfg, logger, stores, opts)
 	if err != nil {
 		_ = stores.Close(context.Background())
 		return nil, err
@@ -82,7 +91,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts Opti
 	return a, nil
 }
 
-func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores) (*App, error) {
+func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores, opts Options) (*App, error) {
 	// Tests may pass stores without a control plane; keys then come only
 	// from the config file.
 	var keyStore auth.KeyStore
@@ -141,16 +150,51 @@ func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores) (*Ap
 		// gRPC needs HTTP/2; without TLS that means h2c.
 		protocols.SetUnencryptedHTTP2(true)
 	}
-	a.server = &http.Server{
-		Handler:           http.MaxBytesHandler(mux, int64(l.MaxRequestBytes)+requestOverheadBytes),
-		Protocols:         protocols,
-		TLSConfig:         tlsConfig,
-		ReadHeaderTimeout: s.ReadHeaderTimeout.Std(),
-		ReadTimeout:       s.ReadTimeout.Std(),
-		WriteTimeout:      s.WriteTimeout.Std(),
-		IdleTimeout:       s.IdleTimeout.Std(),
-		MaxHeaderBytes:    maxHeaderBytes,
-		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	newServer := func(h http.Handler) *http.Server {
+		return &http.Server{
+			Handler:           http.MaxBytesHandler(h, int64(l.MaxRequestBytes)+requestOverheadBytes),
+			Protocols:         protocols,
+			TLSConfig:         tlsConfig,
+			ReadHeaderTimeout: s.ReadHeaderTimeout.Std(),
+			ReadTimeout:       s.ReadTimeout.Std(),
+			WriteTimeout:      s.WriteTimeout.Std(),
+			IdleTimeout:       s.IdleTimeout.Std(),
+			MaxHeaderBytes:    maxHeaderBytes,
+			ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		}
+	}
+
+	// The management API (and the UI) need the control plane. Tests that
+	// pass only telemetry storage run without them.
+	var mgmtMux *http.ServeMux
+	if stores.Control != nil {
+		mgmtMux = mux
+		if cfg.Management.ListenAddress != "" {
+			mgmtMux = http.NewServeMux()
+			mgmtMux.HandleFunc("GET /healthz", a.handleHealth)
+			mgmtMux.HandleFunc("GET /readyz", a.handleReady)
+		}
+		manager := manage.New(manage.Options{Store: stores.Control, Mailer: mail.New(cfg.Mail, logger), Logger: logger,
+			Auth: cfg.Auth, Version: opts.Version, PublicURL: cfg.Management.PublicURL})
+		api, err := httpapi.New(httpapi.Options{Service: manager, Config: cfg.Management, Secure: s.TLS != nil, Logger: logger})
+		if err != nil {
+			return nil, err
+		}
+		api.Mount(mgmtMux)
+		if dir := cfg.Management.UIDir; dir != "" {
+			ui, err := httpapi.UIHandler(dir)
+			if err != nil {
+				return nil, err
+			}
+			mgmtMux.Handle("/", ui)
+		}
+	}
+	a.server = newServer(mux)
+	if mgmtMux != nil && mgmtMux != mux {
+		a.mgmt = newServer(mgmtMux)
+		if a.mgmtListener, err = net.Listen("tcp", cfg.Management.ListenAddress); err != nil {
+			return nil, fmt.Errorf("listen on %s: %w", cfg.Management.ListenAddress, err)
+		}
 	}
 
 	a.listener, err = net.Listen("tcp", s.ListenAddress)
@@ -163,6 +207,23 @@ func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores) (*Ap
 // Addr is the address the service listens on.
 func (a *App) Addr() net.Addr {
 	return a.listener.Addr()
+}
+
+// ManagementAddr is the management listener's address, or Addr when the
+// management API shares it.
+func (a *App) ManagementAddr() net.Addr {
+	if a.mgmtListener != nil {
+		return a.mgmtListener.Addr()
+	}
+	return a.listener.Addr()
+}
+
+// servers returns the HTTP servers and their listeners.
+func (a *App) servers() ([]*http.Server, []net.Listener) {
+	if a.mgmt == nil {
+		return []*http.Server{a.server}, []net.Listener{a.listener}
+	}
+	return []*http.Server{a.server, a.mgmt}, []net.Listener{a.listener, a.mgmtListener}
 }
 
 // Serve handles requests until ctx is cancelled. It then stops reporting
@@ -179,17 +240,21 @@ func (a *App) Serve(ctx context.Context) error {
 		a.keys.RunFlusher(flushCtx, lastUsedFlushInterval)
 	}()
 
-	served := make(chan error, 1)
-	go func() {
-		if a.server.TLSConfig != nil {
-			served <- a.server.ServeTLS(a.listener, "", "")
-		} else {
-			served <- a.server.Serve(a.listener)
-		}
-	}()
+	servers, listeners := a.servers()
+	served := make(chan error, len(servers))
+	for i, srv := range servers {
+		go func() {
+			if srv.TLSConfig != nil {
+				served <- srv.ServeTLS(listeners[i], "", "")
+			} else {
+				served <- srv.Serve(listeners[i])
+			}
+		}()
+	}
 	a.ready.Store(true)
 	a.logger.Info("observeflow service started",
 		"address", a.Addr().String(),
+		"management_address", a.ManagementAddr().String(),
 		"tls", a.server.TLSConfig != nil,
 		"environment", a.cfg.Environment,
 		"storage", factory.Describe(a.cfg))
@@ -197,6 +262,12 @@ func (a *App) Serve(ctx context.Context) error {
 	select {
 	case err := <-served:
 		a.ready.Store(false)
+		for _, srv := range servers {
+			_ = srv.Close()
+		}
+		for range len(servers) - 1 {
+			<-served
+		}
 		a.closeStores()
 		return fmt.Errorf("server stopped: %w", err)
 	case <-ctx.Done():
@@ -208,12 +279,16 @@ func (a *App) Serve(ctx context.Context) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var result error
-	if err := a.server.Shutdown(shutdownCtx); err != nil {
-		result = fmt.Errorf("requests still running after %s were cut off", timeout)
-		_ = a.server.Close()
+	for _, srv := range servers {
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			result = fmt.Errorf("requests still running after %s were cut off", timeout)
+			_ = srv.Close()
+		}
 	}
-	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
-		a.logger.Warn("server returned an unexpected error during shutdown", "error", err)
+	for range servers {
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			a.logger.Warn("server returned an unexpected error during shutdown", "error", err)
+		}
 	}
 	a.closeStores()
 	if result == nil {

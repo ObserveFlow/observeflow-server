@@ -226,6 +226,15 @@ func testSessions(t *testing.T, s control.Store) {
 		t.Errorf("LastSeenAt = %v", got.LastSeenAt)
 	}
 
+	list, err := s.Sessions().ListByUser(ctx, w.user.ID, t0.Add(time.Minute))
+	must(t, err)
+	if len(list) != 2 || list[0].TokenHash != "s1" {
+		t.Errorf("ListByUser = %+v, want s1 and s2", list)
+	}
+	if list, _ := s.Sessions().ListByUser(ctx, w.user.ID, t0.Add(3*time.Hour)); len(list) != 0 {
+		t.Errorf("ListByUser after expiry = %d sessions", len(list))
+	}
+
 	must(t, s.Sessions().DeleteByUser(ctx, w.user.ID, "s1"))
 	if _, err := s.Sessions().Get(ctx, "s1", t0); err != nil {
 		t.Errorf("the kept session was deleted: %v", err)

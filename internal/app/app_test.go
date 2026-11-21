@@ -100,7 +100,7 @@ type running struct {
 
 func start(t *testing.T, cfg *config.Config, b backend) *running {
 	t.Helper()
-	a, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: b})
+	a, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: b}, Options{})
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -365,7 +365,7 @@ func TestBuildFailsWithMissingCertificate(t *testing.T) {
 	cfg, _ := testConfig(t)
 	cfg.Server.Insecure = false
 	cfg.Server.TLS = &config.TLS{CertFile: "missing.crt", KeyFile: "missing.key"}
-	if _, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: newTestBackend()}); err == nil {
+	if _, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: newTestBackend()}, Options{}); err == nil {
 		t.Fatal("build succeeded without a certificate")
 	}
 }
