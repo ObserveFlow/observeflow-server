@@ -18,11 +18,17 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 	"github.com/ObserveFlow/observeflow-server/internal/event"
 	"github.com/ObserveFlow/observeflow-server/internal/processor/memory"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
 )
 
 var (
 	testNow = time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
-	testKey = auth.Key{ID: "k1", Project: "booking"}
+	// testKey behaves like v1: a config-file key, so the payload names the
+	// service and environment.
+	testKey = control.KeyScope{KeyID: "config:k1", Project: "booking", Kind: control.KeySecret, Legacy: true}
+	// scopedKey is a control plane key for one service and environment.
+	scopedKey = control.KeyScope{KeyID: "key-1", OrgID: "org-1", ProjectID: "proj-1", ServiceID: "svc-1", EnvironmentID: "env-1",
+		Project: "booking", Service: "booking-api", Environment: "production", Kind: control.KeySecret}
 )
 
 func testOptions() Options {
@@ -231,7 +237,7 @@ func TestNotifyRequestErrors(t *testing.T) {
 
 func TestNotifyRateLimit(t *testing.T) {
 	opts := testOptions()
-	opts.RateLimiter = auth.NewRateLimiter(0.001, 2, []string{"booking"})
+	opts.RateLimiter = auth.NewRateLimiter(0.001, 2)
 	svc, store := newService(opts)
 
 	if _, err := svc.Notify(authed(), newRequest(newEvent(), newEvent())); err != nil {
@@ -297,7 +303,8 @@ func FuzzConvertAndValidate(f *testing.F) {
 		if proto.Unmarshal(data, &req) != nil {
 			return
 		}
-		_, _ = convertSource(req.GetSource())
+		_, _ = convertSource(req.GetSource(), true)
+		_, _ = convertSource(req.GetSource(), false)
 		for _, pe := range req.GetEvents() {
 			ev, problem := convertEvent(pe)
 			if problem == nil {
@@ -305,4 +312,57 @@ func FuzzConvertAndValidate(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestNotifyWithScopedKey(t *testing.T) {
+	svc, store := newService(testOptions())
+	ctx := auth.NewContext(context.Background(), scopedKey)
+
+	// The payload claims another service and environment: the key wins.
+	req := newRequest(newEvent())
+	req.Source.Service, req.Source.Environment = "someone-else", "staging"
+	if _, err := svc.Notify(ctx, req); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	// Service and environment may be left out entirely.
+	req = newRequest(newEvent())
+	req.Source.Service, req.Source.Environment = "", ""
+	if _, err := svc.Notify(ctx, req); err != nil {
+		t.Fatalf("Notify without service: %v", err)
+	}
+	events := store.Events()
+	if len(events) != 2 {
+		t.Fatalf("stored %d events, want 2", len(events))
+	}
+	for _, ev := range events {
+		if ev.Source.Service != "booking-api" || ev.Source.Environment != "production" {
+			t.Errorf("source = %s/%s, want the key's booking-api/production", ev.Source.Service, ev.Source.Environment)
+		}
+		if ev.OrgID != "org-1" || ev.ProjectID != "proj-1" || ev.ServiceID != "svc-1" || ev.EnvironmentID != "env-1" || ev.Project != "booking" {
+			t.Errorf("tenant fields = %q %q %q %q %q", ev.OrgID, ev.ProjectID, ev.ServiceID, ev.EnvironmentID, ev.Project)
+		}
+	}
+}
+
+func TestNotifyLegacyKeyNeedsService(t *testing.T) {
+	svc, _ := newService(testOptions())
+	req := newRequest(newEvent())
+	req.Source.Service = ""
+	if _, err := svc.Notify(authed(), req); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("legacy key without source.service: %v, want InvalidArgument", err)
+	}
+}
+
+func TestNotifyRateLimitIsPerProjectID(t *testing.T) {
+	opts := testOptions()
+	opts.RateLimiter = auth.NewRateLimiter(0.001, 2)
+	svc, _ := newService(opts)
+	other := scopedKey
+	other.ProjectID = "proj-2" // same slug, different project (another organization)
+	if _, err := svc.Notify(auth.NewContext(context.Background(), scopedKey), newRequest(newEvent(), newEvent())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Notify(auth.NewContext(context.Background(), other), newRequest(newEvent(), newEvent())); err != nil {
+		t.Errorf("a project with the same slug in another organization shared the limit: %v", err)
+	}
 }

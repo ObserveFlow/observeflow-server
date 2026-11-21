@@ -68,8 +68,8 @@ Response:
 
 | Field | Required | Notes |
 |---|---|---|
-| `service` | yes | 1 to 100 letters, digits, `.`, `_` or `-`, starting with a letter or digit |
-| `environment` | no | Same characters as `service`; stored in lowercase. Defaults to `production` |
+| `service` | with legacy keys | 1 to 100 letters, digits, `.`, `_` or `-`, starting with a letter or digit. A key that belongs to a service decides the service itself and ignores this field. Keys from the config file (legacy keys) need it. |
+| `environment` | no | Same characters as `service`; stored in lowercase. Like `service`, decided by the key when the key belongs to an environment. Legacy keys default to `production`. |
 | `appVersion`, `hostname`, `os`, `runtimeVersion`, `sdkName`, `sdkVersion` | no | Free text, at most 256 bytes each |
 
 ### `events[]`: up to 100 per request
@@ -125,7 +125,7 @@ When the whole request fails, the response has a non-200 status and a JSON body 
 
 | HTTP | `code` | Cause | Send again? |
 |---|---|---|---|
-| 400 | `invalid_argument` | Malformed JSON; missing or invalid `source.service` or `source.environment`; no events; more than 100 events | No; fix the request |
+| 400 | `invalid_argument` | Malformed JSON; invalid `source.service` or `source.environment` (or a missing `source.service` with a legacy key); no events; more than 100 events | No; fix the request |
 | 401 | `unauthenticated` | Missing, malformed or unknown API key | No; fix the key |
 | 429 | `resource_exhausted` | The project's rate limit was exceeded, or the request is larger than 1 MiB | Rate limit: later, with backoff. Too large: no; split it |
 | 503 | `unavailable` | The service is at its concurrent-request limit, or the database is unavailable | Later, with backoff |

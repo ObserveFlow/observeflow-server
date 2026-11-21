@@ -108,12 +108,17 @@ Any field you leave out takes its default, so a production config can be this sh
     {"id": "booking-20261112", "project": "booking", "sha256": "<sha256 from observeflow keygen>"}
   ],
   "storage": {
-    "mongodb": {
-      "uri": "mongodb://observeflow:<password>@mongo1:27017,mongo2:27017,mongo3:27017/?replicaSet=rs0&authSource=observeflow"
-    }
+    "telemetry": {
+      "mongodb": {
+        "uri": "${OBSERVEFLOW_MONGODB_URI}"
+      }
+    },
+    "control": {}
   }
 }
 ```
+
+`${OBSERVEFLOW_MONGODB_URI}` is read from the service's environment, so the password stays out of the file. The shipped systemd unit reads `/etc/observeflow/observeflow.env` if it exists: put `OBSERVEFLOW_MONGODB_URI=...` there, mode `0640`, owned by `root:observeflow`. The URI must point at a replica set, such as `mongodb://observeflow:<password>@mongo1:27017,mongo2:27017,mongo3:27017/?replicaSet=rs0&authSource=observeflow`. `"control": {}` turns on the control plane with its defaults: same MongoDB, same database.
 
 To set limits, rate limits, retention or redaction, start from `$SRC/deploy/config.example.json` instead, which has every field. The [configuration table](service.md#configuration) explains each one.
 
@@ -122,7 +127,8 @@ The file contains the MongoDB password, so install it readable only by root and 
 ```sh
 sudo install -m 0640 -o root -g observeflow config.json /etc/observeflow/config.json
 sudo -u observeflow /usr/local/bin/observeflow check-config -config /etc/observeflow/config.json
-# /etc/observeflow/config.json is valid: environment production, listening on :8443 with TLS, storage mongodb, 1 API key(s)
+# /etc/observeflow/config.json is valid: environment production, listening on :8443 with TLS, 1 API key(s)
+# storage: telemetry mongodb (database observeflow, collection events), control plane mongodb (database observeflow, shared connection)
 ```
 
 ### Step 5: Start the service
@@ -145,6 +151,17 @@ journalctl -u observeflow -f   # logs, as JSON lines
 
 To listen on a port below 1024, such as 443, uncomment `AmbientCapabilities` in the unit file.
 
+### Step 5b: Create the first administrator
+
+With `storage.control` configured, create the account that will sign in to the dashboard. You're asked for its password twice:
+
+```sh
+sudo -u observeflow /usr/local/bin/observeflow bootstrap-admin -config /etc/observeflow/config.json \
+  -email you@example.com -name "Your Name" -org "Acme Corp"
+```
+
+This works once per installation. Everyone else joins by invitation, unless you turn public sign-up on. To move the config file's API keys into the control plane at the same time, see [service.md › Moving keys to the control plane](service.md#moving-keys-to-the-control-plane).
+
 ### Step 6: Check that it works
 
 ```sh
@@ -165,7 +182,7 @@ The event is now in MongoDB: `db.events.find({service: "smoke-test"})`. If the c
 
 ### Upgrades and changes
 
-- **Upgrading:** repeat step 1 with the new version, then run `sudo systemctl restart observeflow`. In-flight requests finish before the old process exits.
+- **Upgrading:** repeat step 1 with the new version, then run `sudo systemctl restart observeflow`. In-flight requests finish before the old process exits. The service applies control plane schema migrations as it starts. **From this version the control plane is always used, so MongoDB must be a replica set**; a v1 install on a standalone `mongod` refuses to start until it is converted (see [service.md › Local development](service.md#local-development) for the two commands). When several instances share one database, you can run `observeflow migrate` once instead and start them with `-no-migrate`.
 - **Config changes, new API keys and renewed certificates:** run `check-config`, then restart. The service reads its files only at startup.
 - **Rotating or revoking a key:** see [service.md › API keys](service.md#api-keys).
 

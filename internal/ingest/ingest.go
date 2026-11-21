@@ -66,9 +66,21 @@ func (s *Service) Notify(ctx context.Context, req *observeflowv1.NotifyRequest) 
 	if !ok {
 		return nil, connect.NewError(connect.CodeUnauthenticated, "missing credentials")
 	}
-	source, err := convertSource(req.GetSource())
+	source, err := convertSource(req.GetSource(), key.Legacy)
 	if err != nil {
 		return nil, err
+	}
+	if !key.Legacy {
+		// A key belongs to one service and environment; the payload's say is
+		// ignored, so a misconfigured SDK cannot report as another service.
+		if (source.Service != "" && source.Service != key.Service) || (source.Environment != "" && source.Environment != key.Environment) {
+			s.opts.Logger.Debug("payload service or environment differs from the API key's; using the key's",
+				"key_id", key.KeyID, "payload_service", source.Service, "payload_environment", source.Environment,
+				"service", key.Service, "environment", key.Environment)
+		}
+		source.Service, source.Environment = key.Service, key.Environment
+	} else if source.Environment == "" {
+		source.Environment = defaultEnvironment
 	}
 
 	n := len(req.GetEvents())
@@ -79,7 +91,11 @@ func (s *Service) Notify(ctx context.Context, req *observeflowv1.NotifyRequest) 
 		return nil, connect.Errorf(connect.CodeInvalidArgument,
 			"request has %d events, the limit is %d", n, s.opts.MaxEventsPerRequest)
 	}
-	if !s.opts.RateLimiter.Allow(key.Project, n) {
+	limitKey := key.ProjectID
+	if limitKey == "" {
+		limitKey = "legacy:" + key.Project
+	}
+	if !s.opts.RateLimiter.Allow(limitKey, n) {
 		s.opts.Logger.Warn("rate limit exceeded", "project", key.Project, "service", source.Service, "events", n)
 		return nil, connect.Errorf(connect.CodeResourceExhausted, "rate limit exceeded for project %q", key.Project)
 	}
@@ -107,6 +123,7 @@ func (s *Service) Notify(ctx context.Context, req *observeflowv1.NotifyRequest) 
 		}
 		seen[ev.EventID] = true
 		ev.Project = key.Project
+		ev.OrgID, ev.ProjectID, ev.ServiceID, ev.EnvironmentID = key.OrgID, key.ProjectID, key.ServiceID, key.EnvironmentID
 		ev.Source = source
 		ev.ReceivedAt = now
 		s.opts.Redactor.Apply(ev.Attributes)
@@ -141,7 +158,9 @@ func (s *Service) Notify(ctx context.Context, req *observeflowv1.NotifyRequest) 
 	return &observeflowv1.NotifyResponse{AcceptedCount: int32(len(accepted)), Rejections: rejections}, nil
 }
 
-func convertSource(src *observeflowv1.Source) (event.Source, error) {
+// convertSource reads the request's source. Service and environment are
+// required only for legacy keys; other keys supply their own.
+func convertSource(src *observeflowv1.Source, legacy bool) (event.Source, error) {
 	s := event.Source{
 		Service:        strings.TrimSpace(src.GetService()),
 		Environment:    strings.ToLower(strings.TrimSpace(src.GetEnvironment())),
@@ -152,14 +171,15 @@ func convertSource(src *observeflowv1.Source) (event.Source, error) {
 		SDKName:        src.GetSdkName(),
 		SDKVersion:     src.GetSdkVersion(),
 	}
-	if s.Environment == "" {
-		s.Environment = defaultEnvironment
-	}
-	if !event.ValidName(s.Service) {
+	if legacy && !event.ValidName(s.Service) {
 		return s, connect.NewError(connect.CodeInvalidArgument,
 			"source.service is required: 1 to 100 letters, digits, '.', '_' or '-'")
 	}
-	if !event.ValidName(s.Environment) {
+	if s.Service != "" && !event.ValidName(s.Service) {
+		return s, connect.NewError(connect.CodeInvalidArgument,
+			"source.service must be 1 to 100 letters, digits, '.', '_' or '-'")
+	}
+	if s.Environment != "" && !event.ValidName(s.Environment) {
 		return s, connect.NewError(connect.CodeInvalidArgument,
 			"source.environment must be 1 to 100 letters, digits, '.', '_' or '-'")
 	}

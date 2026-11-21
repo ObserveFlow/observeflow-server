@@ -8,6 +8,8 @@ package memory
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -85,7 +87,15 @@ type Store struct {
 	db *db
 	// tx is the state a transaction works on; nil outside transactions.
 	tx *state
+	// txn tracks whether the transaction has been aborted by a conflict.
+	txn *txn
 }
+
+// txn mirrors MongoDB: a conflict inside a transaction aborts it.
+type txn struct{ aborted error }
+
+// errAborted is returned by calls made after a conflict ended the transaction.
+var errAborted = errors.New("memory: transaction aborted by an earlier conflict")
 
 var _ control.Store = (*Store)(nil)
 
@@ -97,7 +107,14 @@ func New() *Store {
 // do runs fn on the current state: the transaction's, or the shared one under the lock.
 func (s *Store) do(fn func(st *state) error) error {
 	if s.tx != nil {
-		return fn(s.tx)
+		if s.txn.aborted != nil {
+			return errAborted
+		}
+		err := fn(s.tx)
+		if errors.Is(err, control.ErrConflict) {
+			s.txn.aborted = err
+		}
+		return err
 	}
 	s.db.mu.Lock()
 	defer s.db.mu.Unlock()
@@ -111,8 +128,13 @@ func (s *Store) WithTx(ctx context.Context, fn func(ctx context.Context, tx cont
 	s.db.mu.Lock()
 	defer s.db.mu.Unlock()
 	work := s.db.st.clone()
-	if err := fn(ctx, &Store{db: s.db, tx: work}); err != nil {
+	t := &txn{}
+	if err := fn(ctx, &Store{db: s.db, tx: work, txn: t}); err != nil {
 		return err
+	}
+	if t.aborted != nil {
+		// fn carried on after a conflict; MongoDB would fail the commit.
+		return fmt.Errorf("transaction aborted: %w", t.aborted)
 	}
 	s.db.st = work
 	return nil
@@ -997,6 +1019,20 @@ func (r apiKeys) Get(_ context.Context, orgID, id control.ID) (control.APIKey, e
 	return out, err
 }
 
+func (r apiKeys) GetByHash(_ context.Context, hash string) (control.APIKey, error) {
+	var out control.APIKey
+	err := r.s.do(func(st *state) error {
+		for _, k := range st.keys {
+			if k.Hash == hash {
+				out = cloneKey(k)
+				return nil
+			}
+		}
+		return control.ErrNotFound
+	})
+	return out, err
+}
+
 func (r apiKeys) LookupByHash(_ context.Context, hash string) (control.KeyScope, error) {
 	var out control.KeyScope
 	err := r.s.do(func(st *state) error {
@@ -1006,12 +1042,13 @@ func (r apiKeys) LookupByHash(_ context.Context, hash string) (control.KeyScope,
 			}
 			svc, okS := st.services[k.ServiceID]
 			env, okE := st.environments[k.EnvironmentID]
-			if k.Revoked() || !okS || !okE {
+			proj, okP := st.projects[k.ProjectID]
+			if k.Revoked() || !okS || !okE || !okP {
 				return control.ErrNotFound
 			}
 			out = control.KeyScope{
 				KeyID: k.ID, OrgID: k.OrgID, ProjectID: k.ProjectID, ServiceID: k.ServiceID, EnvironmentID: k.EnvironmentID,
-				Service: svc.Name, Environment: env.Name, Kind: k.Kind, AllowedOrigins: slices.Clone(k.AllowedOrigins), Legacy: k.Legacy,
+				Project: proj.Slug, Service: svc.Name, Environment: env.Name, Kind: k.Kind, AllowedOrigins: slices.Clone(k.AllowedOrigins), Legacy: k.Legacy,
 			}
 			return nil
 		}

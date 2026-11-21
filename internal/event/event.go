@@ -46,9 +46,15 @@ type Source struct {
 
 type Event struct {
 	EventID string
-	// Project comes from the API key, never from the client's payload.
-	Project string
-	Source  Source
+	// The tenant fields come from the API key, never from the client's
+	// payload. Project is the project's slug; the IDs are empty for keys
+	// still listed in the config file, which belong to no organization.
+	Project       string
+	OrgID         string
+	ProjectID     string
+	ServiceID     string
+	EnvironmentID string
+	Source        Source
 	// Timestamp is when the event happened, by the client's clock.
 	Timestamp time.Time
 	// ReceivedAt is set by the service when the event arrives.

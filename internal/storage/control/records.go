@@ -269,9 +269,12 @@ type KeyScope struct {
 	ProjectID     ID
 	ServiceID     ID
 	EnvironmentID ID
-	Service       string
-	Environment   string
-	Kind          KeyKind
+	// Project, Service and Environment are names (slugs), which events store
+	// next to the IDs so they stay readable.
+	Project     string
+	Service     string
+	Environment string
+	Kind        KeyKind
 	// AllowedOrigins is a copy; callers may keep it.
 	AllowedOrigins []string
 	Legacy         bool
@@ -370,6 +373,30 @@ type AuditEntry struct {
 // NormalizeEmail returns the form emails are stored and looked up in.
 func NormalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
+}
+
+// Slugify turns a display name into a slug: lower-case letters and digits
+// separated by single dashes, at most 60 characters. It returns "" when the
+// name has no letters or digits.
+func Slugify(name string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			if dash && b.Len() > 0 {
+				b.WriteByte('-')
+			}
+			dash = false
+			b.WriteRune(r)
+		default:
+			dash = true
+		}
+		if b.Len() >= 60 {
+			break
+		}
+	}
+	return strings.TrimRight(b.String()[:min(b.Len(), 60)], "-")
 }
 
 // NormalizeSlug returns the form slugs and service names are stored in.

@@ -14,6 +14,9 @@ Wants=network-online.target
 Type=simple
 User=observeflow
 Group=observeflow
+# Optional: variables for ${NAME} references in the config, such as
+# OBSERVEFLOW_MONGODB_URI=mongodb://... Keep it mode 0640, root:observeflow.
+EnvironmentFile=-/etc/observeflow/observeflow.env
 ExecStart=/usr/local/bin/observeflow serve -config /etc/observeflow/config.json
 Restart=on-failure
 RestartSec=5s

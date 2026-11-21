@@ -38,6 +38,7 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/config"
 	"github.com/ObserveFlow/observeflow-server/internal/event"
 	"github.com/ObserveFlow/observeflow-server/internal/processor/memory"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/factory"
 )
 
 // testBackend is an in-memory backend whose behaviour tests can control.
@@ -78,7 +79,7 @@ func testConfig(t *testing.T) (*config.Config, string) {
 	cfg.Server.ListenAddress = "127.0.0.1:0"
 	cfg.Server.Insecure = true
 	cfg.Server.ShutdownTimeout = config.Duration(5 * time.Second)
-	cfg.Storage.Type = config.StorageDevLog
+	cfg.Storage.Telemetry.Type = config.StorageDevLog
 	apiKey, hash := auth.Generate()
 	cfg.APIKeys = []config.APIKey{{ID: "test", Project: "booking", SHA256: hash}}
 	if err := cfg.Validate(); err != nil {
@@ -99,7 +100,7 @@ type running struct {
 
 func start(t *testing.T, cfg *config.Config, b backend) *running {
 	t.Helper()
-	a, err := build(cfg, testLogger(t), b)
+	a, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: b})
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -364,7 +365,7 @@ func TestBuildFailsWithMissingCertificate(t *testing.T) {
 	cfg, _ := testConfig(t)
 	cfg.Server.Insecure = false
 	cfg.Server.TLS = &config.TLS{CertFile: "missing.crt", KeyFile: "missing.key"}
-	if _, err := build(cfg, testLogger(t), newTestBackend()); err == nil {
+	if _, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: newTestBackend()}); err == nil {
 		t.Fatal("build succeeded without a certificate")
 	}
 }
@@ -545,21 +546,25 @@ func TestServeWithMongoDB(t *testing.T) {
 		t.Skip("OBSERVEFLOW_TEST_MONGO_URI is not set")
 	}
 	cfg, apiKey := testConfig(t)
-	cfg.Storage.Type = config.StorageMongoDB
-	cfg.Storage.MongoDB.URI = uri
-	cfg.Storage.MongoDB.Database = "observeflow_test_" + uuid.NewV4().String()[:8]
+	cfg.Storage.Telemetry.Type = config.StorageMongoDB
+	cfg.Storage.Telemetry.MongoDB.URI = uri
+	cfg.Storage.Telemetry.MongoDB.Database = "observeflow_test_" + uuid.NewV4().String()[:8]
+	ctl := config.DefaultControlStorage()
+	ctl.MongoDB.URI = uri
+	ctl.MongoDB.Database = cfg.Storage.Telemetry.MongoDB.Database
+	cfg.Storage.Control = &ctl
 
 	client, err := mongo.Connect(options.Client().ApplyURI(uri))
 	if err != nil {
 		t.Fatal(err)
 	}
-	db := client.Database(cfg.Storage.MongoDB.Database)
+	db := client.Database(cfg.Storage.Telemetry.MongoDB.Database)
 	t.Cleanup(func() {
 		_ = db.Drop(context.Background())
 		_ = client.Disconnect(context.Background())
 	})
 
-	a, err := New(t.Context(), cfg, testLogger(t))
+	a, err := New(t.Context(), cfg, testLogger(t), Options{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -12,10 +12,15 @@
     }
   ],
   "storage": {
-    "type": "mongodb",
-    "mongodb": {
-      "uri": "mongodb://127.0.0.1:27017",
-      "database": "observeflow_dev"
+    "telemetry": {
+      "type": "mongodb",
+      "mongodb": {
+        "uri": "mongodb://127.0.0.1:27017",
+        "database": "observeflow_dev"
+      }
+    },
+    "control": {
+      "type": "memory"
     }
   },
   "log": {

@@ -561,11 +561,13 @@ func testAPIKeys(t *testing.T, s control.Store) {
 	scope, err := s.APIKeys().LookupByHash(ctx, w.key.Hash)
 	must(t, err)
 	want := control.KeyScope{KeyID: w.key.ID, OrgID: w.org.ID, ProjectID: w.project.ID, ServiceID: w.service.ID, EnvironmentID: w.env.ID,
-		Service: "booking-api", Environment: "production", Kind: control.KeySecret}
+		Project: "platform", Service: "booking-api", Environment: "production", Kind: control.KeySecret}
 	if !reflect.DeepEqual(scope, want) {
 		t.Errorf("LookupByHash = %+v, want %+v", scope, want)
 	}
 	_, err = s.APIKeys().LookupByHash(ctx, "unknown")
+	wantErr(t, err, control.ErrNotFound)
+	_, err = s.APIKeys().GetByHash(ctx, "unknown")
 	wantErr(t, err, control.ErrNotFound)
 
 	pub := newKey(w, unique("hash"))
@@ -591,6 +593,9 @@ func testAPIKeys(t *testing.T, s control.Store) {
 	}
 	_, err = s.APIKeys().LookupByHash(ctx, w.key.Hash)
 	wantErr(t, err, control.ErrNotFound)
+	if byHash, err := s.APIKeys().GetByHash(ctx, w.key.Hash); err != nil || byHash.ID != w.key.ID || !byHash.Revoked() {
+		t.Errorf("GetByHash of a revoked key = %+v, %v; want it, revoked", byHash, err)
+	}
 	n, err = s.APIKeys().CountActiveByEnvironment(ctx, w.org.ID, w.env.ID)
 	must(t, err)
 	if n != 1 {
@@ -736,6 +741,21 @@ func testTransactions(t *testing.T, s control.Store) {
 	}))
 	if _, err := s.Projects().Get(ctx, w.org.ID, p.ID); err != nil {
 		t.Errorf("a committed write is missing: %v", err)
+	}
+
+	// A conflict ends the transaction: later calls fail, and WithTx fails
+	// even when fn swallows the conflict (MongoDB fails the commit).
+	err = s.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+		if err := tx.Projects().Create(ctx, control.Project{ID: control.NewID(), OrgID: w.org.ID, Name: "Dup", Slug: "tx"}); !errors.Is(err, control.ErrConflict) {
+			t.Errorf("duplicate slug in a transaction: %v", err)
+		}
+		if _, err := tx.Projects().List(ctx, w.org.ID); err == nil {
+			t.Error("a call after a conflict succeeded; the transaction should be aborted")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Error("WithTx succeeded after fn swallowed a conflict")
 	}
 
 	// A unique conflict inside a transaction rolls back its other writes.

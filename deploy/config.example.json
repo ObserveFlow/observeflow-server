@@ -38,20 +38,35 @@
     }
   ],
   "storage": {
-    "type": "mongodb",
-    "mongodb": {
-      "uri": "mongodb://observeflow:CHANGE-ME@127.0.0.1:27017/?replicaSet=rs0&authSource=observeflow",
-      "database": "observeflow",
-      "collection": "events",
-      "write_concern": "majority",
-      "connect_timeout": "10s",
-      "max_pool_size": 100
+    "telemetry": {
+      "type": "mongodb",
+      "mongodb": {
+        "uri": "mongodb://observeflow:CHANGE-ME@127.0.0.1:27017/?replicaSet=rs0&authSource=observeflow",
+        "database": "observeflow",
+        "collection": "events",
+        "write_concern": "majority",
+        "connect_timeout": "10s",
+        "max_pool_size": 100
+      },
+      "retention_days": {
+        "error": 90,
+        "warning": 90,
+        "info": 14
+      }
     },
-    "retention_days": {
-      "error": 90,
-      "warning": 90,
-      "info": 14
+    "control": {
+      "type": "mongodb",
+      "mongodb": {
+        "database": "observeflow",
+        "write_concern": "majority"
+      }
     }
+  },
+  "auth": {
+    "key_cache_ttl": "30s",
+    "session_idle_timeout": "12h",
+    "session_absolute_timeout": "720h",
+    "audit_retention_days": 365
   },
   "log": {
     "level": "info"

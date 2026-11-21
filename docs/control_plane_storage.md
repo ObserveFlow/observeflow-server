@@ -257,6 +257,9 @@ Notes:
 - **Cascades** delete by `org_id` / `project_id` / `service_id` filters inside the transaction. These are all indexed, so a cascade never scans a collection.
 - **Write concern:** `majority` with journal, as telemetry storage already uses. Reads that follow a write in the same request (create, then return) go to the primary.
 - **TTL indexes** clean up sessions, tokens, stale invitations and old audit entries. Reads also check `expires_at` themselves, because the TTL monitor runs only once a minute.
+- **Parent checks are writes.** "Check the parent, then insert the child" runs in a transaction and increments the parent's `rev` field instead of only reading it. A concurrent delete of the parent then conflicts, and MongoDB retries one side, so no child is left orphaned. `TestNoOrphansWhenParentDeletedConcurrently` covers this: with a plain read instead, every round leaves orphans. Audit appends are the exception (a plain read), because every management action appends one, and an orphaned entry is harmless and expires.
+- **Key lookups are one read.** `api_keys` documents carry `service_name` and `environment_name`. Both names are immutable, and deleting either record deletes its keys.
+- **Times are stored to the millisecond.** Times that mean "never" when zero (`revoked_at`, `last_used_at`, `email_verified_at`…) are absent fields rather than zero dates.
 - **Same database as telemetry is fine:** telemetry uses only the `events` collection. A basic install can point both stores at one database (§9).
 
 ---
@@ -337,6 +340,7 @@ The config stays JSON, with unknown fields rejected (gap report C-6). It adopts 
 
 - **Types:** control accepts `mongodb` or `memory`. `memory` is refused in production, as `devlog` already is for telemetry. Telemetry keeps `mongodb` and `devlog`.
 - **Shared client:** when both stores use the same URI, the factory opens one `mongo.Client` for both.
+- **When the control plane is opened:** until step 5 (the ingest switch) nothing uses the control plane, so the server opens it only when `storage.control` is set. Opening it requires a replica set, and doing that for every config would break standalone installs for no benefit. From step 5 it's required, and an absent `storage.control` defaults to the telemetry MongoDB settings.
 - **Old configs (R6):** a config with the v1 shape (`storage.type` / `storage.mongodb`) is still accepted for one release, with a startup warning. It's read as the telemetry store, with the control store defaulting to the same MongoDB settings. Upgrading an existing install needs no config change.
 - **`check-config`** reports both stores. `observeflow keygen` stays for emergency keys (§10.2).
 
@@ -363,7 +367,23 @@ For legacy keys, ingestion keeps v1 behaviour: service and environment come from
 
 As long as the config file still lists `api_keys`, those keys are also accepted at startup, merged into the cache as legacy scopes, with a deprecation warning. This lets an operator upgrade first and import later. The fallback is removed one release after this ships.
 
-### 10.3 Schema migrations
+### 10.3 Transactions and conflicts (learned in step 4)
+
+In MongoDB, a duplicate-key error inside a transaction aborts it. Every later call, and the commit, then fails with an error labelled transient, which makes the driver retry the whole function for up to two minutes. Code must therefore **check before writing** (`Get`, `GetBySlug`, `APIKeys.GetByHash`) rather than attempt a write and catch the conflict.
+
+The contract now says so, and two things enforce it:
+- The memory adapter aborts a transaction after a conflict, so the mistake fails fast in unit tests. This is how the first version of `import-config-keys` was caught.
+- The MongoDB adapter reports the original conflict instead of retrying when the function swallowed it or failed only with the resulting transient error.
+
+### 10.4 What step 5 changed from this design
+
+- **Rate limits stay per project** (by project ID, or by slug for config keys), not per service and environment as §8.2 proposed. That's what `rate_limit` has always documented. Two organizations with the same project slug get separate limits.
+- **No deprecation warning for `api_keys` yet.** Until the dashboard can create keys, the config file (via `keygen`) and `import-config-keys` are the only ways to get one, so a warning would point at a path that doesn't exist yet.
+- **`storage.control.mongodb.database` defaults to the telemetry database,** not `observeflow`. The end-to-end upgrade test showed that otherwise a v1 config's keys land in a different database than its events.
+- **Key scopes carry the project slug** (schema version 2 backfills it onto existing keys), so events keep v1's `project` value next to the new IDs.
+- **CORS preflight for public keys is not done.** Origins are enforced, but browser preflight waits for the browser SDK.
+
+### 10.5 Schema migrations
 
 The `installation` document holds `schema_version`. The MongoDB adapter has an ordered list of `func(ctx, db) error` migrations. Index creation runs on every start (idempotent, as in `mongostore`); migrations run once each. PostgreSQL will use numbered SQL files under `migrations/postgres/`, the directory the blueprint already reserves.
 

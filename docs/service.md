@@ -32,10 +32,15 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe 
 
 | Command | Purpose |
 |---|---|
-| `observeflow serve -config <file>` | Start the service |
+| `observeflow serve -config <file> [-no-migrate]` | Start the service. It applies control plane schema migrations at startup unless `-no-migrate` is given; it then refuses to start while migrations are pending. |
 | `observeflow check-config -config <file>` | Validate a config file and print a summary; exits 1 on errors |
 | `observeflow keygen -project <name> [-id <name>]` | Create an API key and print the entry for the config file |
+| `observeflow bootstrap-admin -config <file> -email <email> -name <name> -org <organization> [-password-file <file>]` | Create the first administrator, owner of the organization, and mark the installation initialized. Works once. The password is prompted for twice on the terminal, or read from the first line of `-password-file`, which must be mode `0600`. It is never taken from a flag, so it stays out of shell history. |
+| `observeflow import-config-keys -config <file> -org <organization>` | Copy the config file's `api_keys` into the control plane with their hashes unchanged, so services keep working; see [Moving keys to the control plane](#moving-keys-to-the-control-plane). Running it again changes nothing. |
+| `observeflow migrate -config <file>` | Apply pending control plane schema migrations and print the versions |
 | `observeflow version` | Print the build version |
+
+`bootstrap-admin`, `import-config-keys` and `migrate` need a `storage.control` block of type `mongodb`.
 
 ## Configuration
 
@@ -43,6 +48,7 @@ All configuration is in one JSON file, passed with `-config`.
 - **Defaults:** any field you leave out takes the default below.
 - **Unknown fields are an error,** so typos are caught at startup.
 - **Durations** are strings such as `"5s"`, `"2m"` or `"24h"`.
+- **Environment variables:** `${NAME}` inside a string value is replaced by the variable `NAME`, so secrets such as the MongoDB password can stay out of the file: `"uri": "${OBSERVEFLOW_MONGODB_URI}"`. A variable that isn't set is an error, never an empty string.
 - **Examples:**
   - [deploy/config.example.json](../deploy/config.example.json) is a production example with every field.
   - [deploy/config.dev.json](../deploy/config.dev.json) is for local development.
@@ -51,7 +57,7 @@ The file can contain the MongoDB password. Make it readable only by the service,
 
 | Field | Default | Meaning |
 |---|---|---|
-| `environment` | `production` | Environment of the observeflow service itself. `production` refuses `server.insecure` and the `devlog` storage. |
+| `environment` | `production` | Environment of the observeflow service itself. `production` refuses `server.insecure`, the `devlog` telemetry storage and the `memory` control plane. |
 | `server.listen_address` | `:8443` | Address and port to listen on |
 | `server.tls.cert_file`, `server.tls.key_file` | — | PEM certificate (with its chain) and private key. Required unless `server.insecure` is true. |
 | `server.insecure` | `false` | Serve plaintext HTTP/1.1 and HTTP/2 (h2c). Local development only. |
@@ -72,15 +78,24 @@ The file can contain the MongoDB password. Make it readable only by the service,
 | `rate_limit.events_per_second` | `100` | Per project, on each service instance. `0` turns rate limiting off. |
 | `rate_limit.burst` | `1000` | Events a project may send at once. Must be at least `max_events_per_request`. |
 | `redaction.filters` | password, passwd, secret, token, authorization, cookie, api_key, apikey, credential | An attribute whose key contains any of these (ignoring case) has its value replaced with `[FILTERED]` before it is stored |
-| `api_keys[]` | — (at least one) | `{id, project, sha256}`; see [API keys](#api-keys) |
-| `storage.type` | `mongodb` | `mongodb`, or `devlog` to only log events (development) |
-| `storage.mongodb.uri` | — | MongoDB connection string |
-| `storage.mongodb.database` | `observeflow` | |
-| `storage.mongodb.collection` | `events` | |
-| `storage.mongodb.write_concern` | `majority` | `majority` or a number of nodes. Writes always wait for the journal. |
-| `storage.mongodb.connect_timeout` | `10s` | Also bounds how long startup waits for MongoDB |
-| `storage.mongodb.max_pool_size` | `100` | Connections per service instance |
-| `storage.retention_days.error` / `.warning` / `.info` | `90` / `90` / `14` | How long events are kept |
+| `api_keys[]` | none | `{id, project, sha256}`. Optional: keys live in the control plane. Keys listed here still work as legacy keys (their events name their own service and environment) unless the control plane holds the same key revoked. See [Moving keys to the control plane](#moving-keys-to-the-control-plane). |
+| `storage.telemetry.type` | `mongodb` | `mongodb`, or `devlog` to only log events (development) |
+| `storage.telemetry.mongodb.uri` | — | MongoDB connection string |
+| `storage.telemetry.mongodb.database` | `observeflow` | |
+| `storage.telemetry.mongodb.collection` | `events` | Must not be a control plane collection name when both share a database |
+| `storage.telemetry.mongodb.write_concern` | `majority` | `majority` or a number of nodes. Writes always wait for the journal. |
+| `storage.telemetry.mongodb.connect_timeout` | `10s` | Also bounds how long startup waits for MongoDB |
+| `storage.telemetry.mongodb.max_pool_size` | `100` | Connections per service instance |
+| `storage.telemetry.retention_days.error` / `.warning` / `.info` | `90` / `90` / `14` | How long events are kept |
+| `storage.control` | the telemetry MongoDB | The control plane: users, organizations, projects, services and API keys. Always used. Left out, it uses the telemetry MongoDB and database, or `memory` when telemetry is `devlog`. |
+| `storage.control.type` | `mongodb` | `mongodb`, or `memory` to keep it in process memory (development; lost on restart) |
+| `storage.control.mongodb.uri` | the telemetry URI | Must be a **replica set**: the control plane needs transactions. When it equals the telemetry URI, both stores share one connection pool, sized by the telemetry settings. |
+| `storage.control.mongodb.database` | the telemetry database | Sharing it with telemetry is fine |
+| `storage.control.mongodb.write_concern` | `majority` | |
+| `storage.control.mongodb.connect_timeout` / `.max_pool_size` | `10s` / `50` | Used only when the control plane has its own URI |
+| `auth.key_cache_ttl` | `30s` | How long a looked-up API key is trusted without reading the control plane again, so how long a revoked key can keep working on each instance. While the control plane is unreachable, keys seen recently keep working for up to 10 more minutes; unseen keys get 503. |
+| `auth.session_idle_timeout` / `.session_absolute_timeout` | `12h` / `720h` | Dashboard sign-in sessions. Used once the management API ships. |
+| `auth.audit_retention_days` | `365` | How long audit log entries are kept |
 | `log.level` | `info` | `debug`, `info`, `warn` or `error` |
 
 Validate a file before deploying it:
@@ -90,6 +105,26 @@ observeflow check-config -config /etc/observeflow/config.json
 ```
 
 The service reads its configuration only at startup. Restart it to apply changes.
+
+**Configs written for v1** put the telemetry settings directly under `storage` (`storage.type`, `storage.mongodb`, `storage.retention_days`). They still work and mean the same as the `storage.telemetry` fields, but `serve` logs a deprecation warning and `check-config` prints one. Move them under `storage.telemetry`.
+
+## Moving keys to the control plane
+
+The service reads API keys from the control plane. To move the config file's keys there without giving services new ones:
+
+```sh
+observeflow import-config-keys -config /etc/observeflow/config.json -org "Acme Corp"
+```
+
+- Each config `project` becomes a project in that organization, created if missing.
+- Each project gets a service named `unassigned` with an environment `default`, which holds the imported keys.
+- The keys are marked **legacy**: their events keep naming their own service and environment, as in v1.
+
+Rotate each legacy key to a key for a real service and environment once the dashboard can do it. Revoking an imported key stops it within `auth.key_cache_ttl`, even while the config file still lists it. After importing, the `api_keys` entries can be removed; until then they act as a fallback for keys that aren't in the control plane.
+
+**Keys that belong to a service** (created in the control plane, not imported) decide the event's `service` and `environment`. Whatever the request's `source` says is ignored, so a misconfigured SDK can't report as another service. Each event also stores `org_id`, `project_id`, `service_id` and `environment_id`. `project` keeps holding the project's slug, so queries written for v1 still work.
+
+**Public keys** (for browser apps) are accepted only when the request's `Origin` header is one of the key's allowed origins. CORS preflight support arrives with the browser SDK.
 
 ## API keys
 
@@ -140,7 +175,7 @@ mongodb://observeflow:<password>@mongo1:27017,mongo2:27017,mongo3:27017/?replica
 
 ### Local development
 
-The service works with a standalone `mongod`. To behave like production, run it as a single-node replica set:
+The control plane needs transactions, so the service refuses to start on a standalone `mongod`. This includes v1 configs, whose control plane defaults to the telemetry MongoDB. For development, either use `"control": {"type": "memory"}`, as [deploy/config.dev.json](../deploy/config.dev.json) does (keys then come only from `api_keys`), or run MongoDB as a single-node replica set, which also behaves like production:
 
 1. Add this to `/etc/mongod.conf`:
    ```yaml
@@ -168,6 +203,7 @@ At startup it creates these indexes on the events collection. Creating them agai
 
 **Documents.** Each event is one document:
 - **Identity and source:** `event_id`, `project`, `service`, `environment`, `app_version`, `hostname`, `os`, `runtime_version`, `sdk_name`, `sdk_version`.
+- **Tenant:** `org_id`, `project_id`, `service_id`, `environment_id`, taken from the API key. They are absent for events sent with a key that is only in the config file.
 - **Times:** `timestamp` (client clock), `received_at` (server clock), `expire_at`.
 - **Error details:** `severity` (`info`, `warning`, `error`), `unhandled`, `message`, `error_type`, `stack`, `causes`.
 - **Attributes:** stored as a list of `{k, v}` pairs.
@@ -266,7 +302,9 @@ It exits 0 after a clean shutdown, or 1 if requests had to be cut off.
 | `set server.tls, or server.insecure for local development` | Neither TLS nor insecure mode is configured |
 | `mongodb is not reachable` at startup | Wrong URI, credentials or network; the service waits `connect_timeout` before giving up |
 | `load TLS certificate` at startup | Wrong path, or the service user cannot read the files |
-| Clients get 401 | The key is not in `api_keys`, the entry's hash doesn't match, or the service wasn't restarted after the change |
+| Clients get 401 | The key is neither in the control plane nor in `api_keys`, was revoked (allow `auth.key_cache_ttl`), or a config entry's hash doesn't match (config changes need a restart) |
+| Clients get 503 "API keys cannot be checked" | The control plane is unreachable and the key wasn't used in the last few minutes; check MongoDB |
+| Clients get 403 "not allowed from this origin" | A public key used from an origin it doesn't list |
 | Clients get 429 | The project is over its rate limit (see the `rate limit exceeded` log), or requests exceed 1 MiB |
 | Clients get 503 `server is busy` | `max_in_flight_requests` reached; MongoDB is probably slow |
 | Clients get 503 `events could not be stored` | MongoDB is failing; check `/readyz` and the `storing events failed` log |

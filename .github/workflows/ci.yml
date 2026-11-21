@@ -8,15 +8,20 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      mongodb:
-        image: mongo:8.0
-        ports:
-          - 27017:27017
     env:
-      OBSERVEFLOW_TEST_MONGO_URI: mongodb://127.0.0.1:27017
+      # The control plane store needs transactions, so tests run against a
+      # single-node replica set. Service containers cannot pass --replSet,
+      # hence the explicit step below.
+      OBSERVEFLOW_TEST_MONGO_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
     steps:
       - uses: actions/checkout@v4
+
+      - name: Start MongoDB (single-node replica set)
+        run: |
+          docker run -d --name mongodb -p 27017:27017 mongo:8.0 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do docker exec mongodb mongosh --quiet --eval 'db.runCommand({ping: 1})' && break; sleep 1; done
+          docker exec mongodb mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
+          for i in $(seq 1 30); do docker exec mongodb mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)' && break; sleep 1; done
 
       - uses: actions/setup-go@v5
         with:

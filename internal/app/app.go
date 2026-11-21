@@ -26,8 +26,7 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/config"
 	"github.com/ObserveFlow/observeflow-server/internal/event"
 	"github.com/ObserveFlow/observeflow-server/internal/ingest"
-	"github.com/ObserveFlow/observeflow-server/internal/processor/devlog"
-	"github.com/ObserveFlow/observeflow-server/internal/storage/mongostore"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/factory"
 )
 
 const (
@@ -37,72 +36,67 @@ const (
 	maxHeaderBytes       = 64 << 10
 	readinessTimeout     = 2 * time.Second
 	closeStorageTimeout  = 10 * time.Second
+	// lastUsedFlushInterval is how often API key last-use times are written.
+	lastUsedFlushInterval = time.Minute
 )
 
-// backend is the storage the service writes to.
-type backend interface {
-	ingest.Processor
-	Ready(ctx context.Context) error
-	Close(ctx context.Context) error
-}
+// backend is the telemetry storage the service writes events to.
+type backend = factory.Telemetry
 
 type App struct {
 	cfg      *config.Config
 	logger   *slog.Logger
-	backend  backend
+	stores   *factory.Stores
+	keys     *auth.KeyCache
 	listener net.Listener
 	server   *http.Server
 	ready    atomic.Bool
+
+	// stopFlusher ends the key cache's flusher, which then writes once more
+	// and closes flusherDone.
+	stopFlusher context.CancelFunc
+	flusherDone chan struct{}
+}
+
+// Options change how New sets the service up.
+type Options struct {
+	// NoMigrate opens the control plane without changing its schema.
+	NoMigrate bool
 }
 
 // New opens storage and starts listening. Requests are not served until
 // Serve is called.
-func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*App, error) {
-	b, err := openBackend(ctx, cfg, logger)
+func New(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts Options) (*App, error) {
+	for _, w := range cfg.Warnings {
+		logger.Warn("deprecated configuration", "detail", w)
+	}
+	stores, err := factory.Open(ctx, cfg, logger, factory.Options{NoMigrate: opts.NoMigrate})
 	if err != nil {
 		return nil, err
 	}
-	a, err := build(cfg, logger, b)
+	a, err := build(cfg, logger, stores)
 	if err != nil {
-		_ = b.Close(context.Background())
+		_ = stores.Close(context.Background())
 		return nil, err
 	}
 	return a, nil
 }
 
-func openBackend(ctx context.Context, cfg *config.Config, logger *slog.Logger) (backend, error) {
-	if cfg.Storage.Type == config.StorageDevLog {
-		logger.Warn("storage type is devlog: events are written to the log and not stored")
-		return devlog.New(logger), nil
+func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores) (*App, error) {
+	// Tests may pass stores without a control plane; keys then come only
+	// from the config file.
+	var keyStore auth.KeyStore
+	if stores.Control != nil {
+		keyStore = stores.Control.APIKeys()
 	}
-	m := cfg.Storage.MongoDB
-	days := cfg.Storage.RetentionDays
-	store, err := mongostore.Open(ctx, mongostore.Options{
-		URI:            m.URI,
-		Database:       m.Database,
-		Collection:     m.Collection,
-		WriteConcern:   m.WriteConcern,
-		ConnectTimeout: m.ConnectTimeout.Std(),
-		MaxPoolSize:    m.MaxPoolSize,
-		Retention: map[event.Severity]time.Duration{
-			event.SeverityError:   time.Duration(days.Error) * 24 * time.Hour,
-			event.SeverityWarning: time.Duration(days.Warning) * 24 * time.Hour,
-			event.SeverityInfo:    time.Duration(days.Info) * 24 * time.Hour,
-		},
+	keys := auth.NewKeyCache(keyStore, auth.KeyCacheOptions{
+		TTL:        cfg.Auth.KeyCacheTTL.Std(),
+		ConfigKeys: cfg.APIKeys,
+		Logger:     logger,
 	})
-	if err != nil {
-		return nil, err
-	}
-	return store, nil
-}
-
-func build(cfg *config.Config, logger *slog.Logger, b backend) (*App, error) {
-	keys, err := auth.NewKeys(cfg.APIKeys)
-	if err != nil {
-		return nil, err
-	}
+	var err error
 	l := cfg.Limits
-	svc := ingest.NewService(b, ingest.Options{
+	svc := ingest.NewService(stores.Telemetry, ingest.Options{
 		Limits: event.Limits{
 			MaxAttributes:         l.MaxAttributes,
 			MaxAttributeKeyLength: l.MaxAttributeKeyLength,
@@ -113,7 +107,7 @@ func build(cfg *config.Config, logger *slog.Logger, b backend) (*App, error) {
 		MaxEventsPerRequest: l.MaxEventsPerRequest,
 		ProcessingTimeout:   l.ProcessingTimeout.Std(),
 		Redactor:            event.NewRedactor(cfg.Redaction.Filters),
-		RateLimiter:         auth.NewRateLimiter(cfg.RateLimit.EventsPerSecond, cfg.RateLimit.Burst, keys.Projects()),
+		RateLimiter:         auth.NewRateLimiter(cfg.RateLimit.EventsPerSecond, cfg.RateLimit.Burst),
 		Logger:              logger,
 	})
 
@@ -126,7 +120,7 @@ func build(cfg *config.Config, logger *slog.Logger, b backend) (*App, error) {
 	)
 	observeflowv1connect.RegisterObserveFlowServiceHandler(rpc, svc)
 
-	a := &App{cfg: cfg, logger: logger, backend: b}
+	a := &App{cfg: cfg, logger: logger, stores: stores, keys: keys}
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, rpc, connecthttp.WithReadMaxBytes(l.MaxRequestBytes))
 	mux.HandleFunc("GET /healthz", a.handleHealth)
@@ -176,6 +170,15 @@ func (a *App) Addr() net.Addr {
 // closes storage. It returns an error if the server failed or the shutdown
 // had to cut requests off.
 func (a *App) Serve(ctx context.Context) error {
+	// The flusher has its own context: it must outlive ctx long enough to
+	// record the keys used by requests that finish during shutdown.
+	flushCtx, stop := context.WithCancel(context.Background())
+	a.stopFlusher, a.flusherDone = stop, make(chan struct{})
+	go func() {
+		defer close(a.flusherDone)
+		a.keys.RunFlusher(flushCtx, lastUsedFlushInterval)
+	}()
+
 	served := make(chan error, 1)
 	go func() {
 		if a.server.TLSConfig != nil {
@@ -189,12 +192,12 @@ func (a *App) Serve(ctx context.Context) error {
 		"address", a.Addr().String(),
 		"tls", a.server.TLSConfig != nil,
 		"environment", a.cfg.Environment,
-		"storage", a.cfg.Storage.Type)
+		"storage", factory.Describe(a.cfg))
 
 	select {
 	case err := <-served:
 		a.ready.Store(false)
-		a.closeBackend()
+		a.closeStores()
 		return fmt.Errorf("server stopped: %w", err)
 	case <-ctx.Done():
 	}
@@ -212,17 +215,21 @@ func (a *App) Serve(ctx context.Context) error {
 	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
 		a.logger.Warn("server returned an unexpected error during shutdown", "error", err)
 	}
-	a.closeBackend()
+	a.closeStores()
 	if result == nil {
 		a.logger.Info("observeflow service stopped")
 	}
 	return result
 }
 
-func (a *App) closeBackend() {
+func (a *App) closeStores() {
+	if a.stopFlusher != nil {
+		a.stopFlusher()
+		<-a.flusherDone // the last flush needs the control plane open
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), closeStorageTimeout)
 	defer cancel()
-	if err := a.backend.Close(ctx); err != nil {
+	if err := a.stores.Close(ctx); err != nil {
 		a.logger.Warn("closing storage failed", "error", err)
 	}
 }
@@ -242,7 +249,7 @@ func (a *App) handleReady(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
 	defer cancel()
-	if err := a.backend.Ready(ctx); err != nil {
+	if err := a.stores.Ready(ctx); err != nil {
 		a.logger.Warn("readiness check failed", "error", err)
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		return

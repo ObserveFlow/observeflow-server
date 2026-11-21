@@ -38,23 +38,15 @@ type Options struct {
 
 type Store struct {
 	client     *mongo.Client
+	ownsClient bool
 	collection *mongo.Collection
 	retention  map[event.Severity]time.Duration
 }
 
 // Open connects to MongoDB, checks that it is reachable and creates the
 // indexes the service needs. Creating indexes that already exist is a no-op.
+// Close disconnects the client.
 func Open(ctx context.Context, opts Options) (*Store, error) {
-	wc, err := parseWriteConcern(opts.WriteConcern)
-	if err != nil {
-		return nil, err
-	}
-	for _, sev := range []event.Severity{event.SeverityInfo, event.SeverityWarning, event.SeverityError} {
-		if opts.Retention[sev] <= 0 {
-			return nil, fmt.Errorf("no retention set for %s events", sev)
-		}
-	}
-
 	client, err := mongo.Connect(options.Client().
 		ApplyURI(opts.URI).
 		SetAppName("observeflow").
@@ -64,20 +56,42 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mongodb: %w", err)
 	}
+	s, err := OpenWithClient(ctx, client, opts)
+	if err != nil {
+		_ = client.Disconnect(context.Background())
+		return nil, err
+	}
+	s.ownsClient = true
+	return s, nil
+}
+
+// OpenWithClient is Open with a client shared with other stores. opts.URI
+// and MaxPoolSize are ignored, ConnectTimeout bounds the startup checks, and
+// Close leaves the client connected.
+func OpenWithClient(ctx context.Context, client *mongo.Client, opts Options) (*Store, error) {
+	wc, err := parseWriteConcern(opts.WriteConcern)
+	if err != nil {
+		return nil, err
+	}
+	for _, sev := range []event.Severity{event.SeverityInfo, event.SeverityWarning, event.SeverityError} {
+		if opts.Retention[sev] <= 0 {
+			return nil, fmt.Errorf("no retention set for %s events", sev)
+		}
+	}
 	s := &Store{
 		client:     client,
 		collection: client.Database(opts.Database).Collection(opts.Collection, options.Collection().SetWriteConcern(wc)),
 		retention:  opts.Retention,
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, opts.ConnectTimeout)
-	defer cancel()
+	if opts.ConnectTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.ConnectTimeout)
+		defer cancel()
+	}
 	if err := s.Ready(ctx); err != nil {
-		_ = client.Disconnect(context.Background())
 		return nil, fmt.Errorf("mongodb is not reachable: %w", err)
 	}
 	if err := s.ensureIndexes(ctx); err != nil {
-		_ = client.Disconnect(context.Background())
 		return nil, err
 	}
 	return s, nil
@@ -108,6 +122,15 @@ var indexes = []mongo.IndexModel{
 			{Key: "severity", Value: 1}, {Key: "timestamp", Value: -1},
 		},
 		Options: options.Index().SetName("project_service_environment_severity_timestamp"),
+	},
+	{
+		// Tenant-scoped queries from the dashboard. Events from keys still
+		// in the config file have no org_id and are not in this index's prefix.
+		Keys: bson.D{
+			{Key: "org_id", Value: 1}, {Key: "project_id", Value: 1}, {Key: "service_id", Value: 1},
+			{Key: "severity", Value: 1}, {Key: "timestamp", Value: -1},
+		},
+		Options: options.Index().SetName("org_project_service_severity_timestamp"),
 	},
 	{
 		Keys:    bson.D{{Key: "attributes.k", Value: 1}, {Key: "attributes.v", Value: 1}},
@@ -161,12 +184,19 @@ func (s *Store) Ready(ctx context.Context) error {
 }
 
 func (s *Store) Close(ctx context.Context) error {
+	if !s.ownsClient {
+		return nil
+	}
 	return s.client.Disconnect(ctx)
 }
 
 type document struct {
 	EventID        string         `bson:"event_id"`
 	Project        string         `bson:"project"`
+	OrgID          string         `bson:"org_id,omitempty"`
+	ProjectID      string         `bson:"project_id,omitempty"`
+	ServiceID      string         `bson:"service_id,omitempty"`
+	EnvironmentID  string         `bson:"environment_id,omitempty"`
 	Service        string         `bson:"service"`
 	Environment    string         `bson:"environment"`
 	AppVersion     string         `bson:"app_version,omitempty"`
@@ -209,6 +239,10 @@ func (s *Store) toDocument(e event.Event) document {
 	d := document{
 		EventID:        e.EventID,
 		Project:        e.Project,
+		OrgID:          e.OrgID,
+		ProjectID:      e.ProjectID,
+		ServiceID:      e.ServiceID,
+		EnvironmentID:  e.EnvironmentID,
 		Service:        e.Source.Service,
 		Environment:    e.Source.Environment,
 		AppVersion:     e.Source.AppVersion,

@@ -4,6 +4,9 @@
 //	observeflow serve -config /etc/observeflow/config.json
 //	observeflow check-config -config /etc/observeflow/config.json
 //	observeflow keygen -project booking
+//	observeflow bootstrap-admin -config ... -email ... -name ... -org ...
+//	observeflow import-config-keys -config ... -org ...
+//	observeflow migrate -config ...
 //	observeflow version
 package main
 
@@ -24,16 +27,24 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 	"github.com/ObserveFlow/observeflow-server/internal/config"
 	"github.com/ObserveFlow/observeflow-server/internal/event"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/factory"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
 const usage = `Usage:
-  observeflow serve -config <file>         start the service
-  observeflow check-config -config <file>  validate a configuration file
-  observeflow keygen -project <name>       create an API key for a project
-  observeflow version                      print the version
+  observeflow serve -config <file> [-no-migrate]  start the service
+  observeflow check-config -config <file>         validate a configuration file
+  observeflow keygen -project <name>              create an API key for a project
+  observeflow bootstrap-admin -config <file> -email <email> -name <name> -org <organization> [-password-file <file>]
+                                                  create the first administrator
+  observeflow import-config-keys -config <file> -org <organization>
+                                                  copy the config file's api_keys into the control plane
+  observeflow migrate -config <file>              apply control plane schema migrations
+  observeflow version                             print the version
+
+bootstrap-admin, import-config-keys and migrate need storage.control in the config.
 `
 
 func main() {
@@ -52,6 +63,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return checkConfig(rest, stdout, stderr)
 	case "keygen":
 		return keygen(rest, stdout, stderr)
+	case "bootstrap-admin":
+		return bootstrapAdmin(rest, stdout, stderr)
+	case "import-config-keys":
+		return importConfigKeys(rest, stdout, stderr)
+	case "migrate":
+		return migrate(rest, stdout, stderr)
 	case "version":
 		fmt.Fprintln(stdout, version)
 		return 0
@@ -73,6 +90,7 @@ func configFlag(name string, stderr io.Writer) (*flag.FlagSet, *string) {
 
 func serve(args []string, stdout, stderr io.Writer) int {
 	fs, configPath := configFlag("serve", stderr)
+	noMigrate := fs.Bool("no-migrate", false, "do not change the control plane schema; fail if `observeflow migrate` is needed")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -88,7 +106,7 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	a, err := app.New(ctx, cfg, logger)
+	a, err := app.New(ctx, cfg, logger, app.Options{NoMigrate: *noMigrate})
 	if err != nil {
 		logger.Error("startup failed", "error", err)
 		return 1
@@ -128,8 +146,12 @@ func checkConfig(args []string, stdout, stderr io.Writer) int {
 	if cfg.Server.Insecure {
 		transport = "plaintext (development only)"
 	}
-	fmt.Fprintf(stdout, "%s is valid: environment %s, listening on %s with %s, storage %s, %d API key(s)\n",
-		*configPath, cfg.Environment, cfg.Server.ListenAddress, transport, cfg.Storage.Type, len(cfg.APIKeys))
+	fmt.Fprintf(stdout, "%s is valid: environment %s, listening on %s with %s, %d API key(s)\n",
+		*configPath, cfg.Environment, cfg.Server.ListenAddress, transport, len(cfg.APIKeys))
+	fmt.Fprintf(stdout, "storage: %s\n", factory.Describe(cfg))
+	for _, w := range cfg.Warnings {
+		fmt.Fprintf(stdout, "warning: %s\n", w)
+	}
 	return 0
 }
 

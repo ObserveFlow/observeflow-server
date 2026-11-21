@@ -18,6 +18,10 @@
 //   - Lists are returned oldest first, except the audit log (newest first).
 //   - Returned records never share memory with the store.
 //   - Authorization (who may do what) is not the store's job.
+//   - Inside WithTx, a conflict ends the transaction, as it does in MongoDB:
+//     later calls in it fail, and WithTx returns an error even if fn
+//     returns nil. To decide what to do, check first (Get, GetBySlug,
+//     GetByHash...) instead of attempting a write and catching the conflict.
 package control
 
 import (
@@ -170,6 +174,9 @@ type APIKeys interface {
 	// Create returns a conflict on "hash" when the hash is already stored.
 	Create(ctx context.Context, k APIKey) error
 	Get(ctx context.Context, orgID, id ID) (APIKey, error)
+	// GetByHash returns the key with this hash, revoked or not. It is not
+	// scoped by organization; it is for idempotent imports, not for requests.
+	GetByHash(ctx context.Context, hash string) (APIKey, error)
 	// LookupByHash resolves a key on the ingest path. Unknown and revoked keys
 	// both return ErrNotFound. It is not scoped by organization: the key is
 	// the scope.

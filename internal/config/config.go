@@ -10,7 +10,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ObserveFlow/observeflow-server/internal/event"
@@ -22,6 +25,8 @@ const Production = "production"
 const (
 	StorageMongoDB = "mongodb"
 	StorageDevLog  = "devlog"
+	// StorageMemory keeps the control plane in process memory; development only.
+	StorageMemory = "memory"
 )
 
 type Config struct {
@@ -34,7 +39,11 @@ type Config struct {
 	Redaction   Redaction `json:"redaction"`
 	APIKeys     []APIKey  `json:"api_keys"`
 	Storage     Storage   `json:"storage"`
+	Auth        Auth      `json:"auth"`
 	Log         Log       `json:"log"`
+
+	// Warnings lists deprecated settings found by Parse. They still work.
+	Warnings []string `json:"-"`
 }
 
 type Server struct {
@@ -82,17 +91,116 @@ type Redaction struct {
 
 // APIKey grants one project the right to submit events. Only the SHA-256 of
 // the key is stored; `observeflow keygen` prints both.
+//
+// Keys now live in the control plane. Config keys still work, as legacy
+// keys; `observeflow import-config-keys` copies them there. They will be
+// deprecated once keys can be created from the dashboard.
 type APIKey struct {
 	ID      string `json:"id"`
 	Project string `json:"project"`
 	SHA256  string `json:"sha256"`
 }
 
+// Storage has two parts: telemetry (events) and the control plane (users,
+// organizations, projects, API keys...). See docs/control_plane_storage.md.
+//
+// Configs written for v1 put the telemetry settings directly under storage
+// ("type", "mongodb", "retention_days"). That layout is still accepted, with a
+// warning, and means the same as putting them under storage.telemetry.
 type Storage struct {
+	Telemetry TelemetryStorage `json:"telemetry"`
+	// Control is the control plane, which holds the API keys. When the file
+	// leaves it out, Parse fills it in: the telemetry MongoDB settings, or
+	// the memory type when telemetry is devlog.
+	Control *ControlStorage `json:"control"`
+
+	// LegacyLayout is true when the file used the v1 layout.
+	LegacyLayout bool `json:"-"`
+}
+
+type TelemetryStorage struct {
 	// Type is "mongodb", or "devlog" to only log events during development.
 	Type          string        `json:"type"`
 	MongoDB       MongoDB       `json:"mongodb"`
 	RetentionDays RetentionDays `json:"retention_days"`
+}
+
+type ControlStorage struct {
+	// Type is "mongodb", or "memory" to keep everything in process memory
+	// during development.
+	Type    string         `json:"type"`
+	MongoDB ControlMongoDB `json:"mongodb"`
+}
+
+// ControlMongoDB configures the control plane's MongoDB, which must be a
+// replica set. An empty URI or Database defaults to the telemetry one. When both
+// URIs are equal the two stores share one client, configured by the
+// telemetry settings, so ConnectTimeout and MaxPoolSize here are then unused.
+type ControlMongoDB struct {
+	URI            string   `json:"uri"`
+	Database       string   `json:"database"`
+	WriteConcern   string   `json:"write_concern"`
+	ConnectTimeout Duration `json:"connect_timeout"`
+	MaxPoolSize    uint64   `json:"max_pool_size"`
+}
+
+// legacyStorage is the v1 layout of the storage block.
+type legacyStorage struct {
+	Type          string        `json:"type"`
+	MongoDB       MongoDB       `json:"mongodb"`
+	RetentionDays RetentionDays `json:"retention_days"`
+}
+
+// UnmarshalJSON reads either layout of the storage block, rejecting unknown
+// fields and a mix of the two. Fields left out keep their current (default)
+// values.
+func (s *Storage) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var legacy, current []string
+	for name := range fields {
+		switch name {
+		case "type", "mongodb", "retention_days":
+			legacy = append(legacy, name)
+		case "telemetry", "control":
+			current = append(current, name)
+		default:
+			return fmt.Errorf("unknown field storage.%s", name)
+		}
+	}
+	if len(legacy) > 0 && len(current) > 0 {
+		return errors.New("storage: put type, mongodb and retention_days under storage.telemetry, or use the old layout without storage.telemetry and storage.control, not both")
+	}
+	if len(legacy) > 0 {
+		l := legacyStorage{Type: s.Telemetry.Type, MongoDB: s.Telemetry.MongoDB, RetentionDays: s.Telemetry.RetentionDays}
+		if err := decodeStrict(data, &l); err != nil {
+			return fmt.Errorf("storage: %w", err)
+		}
+		s.Telemetry = TelemetryStorage(l)
+		s.LegacyLayout = true
+		return nil
+	}
+	if raw, ok := fields["telemetry"]; ok {
+		if err := decodeStrict(raw, &s.Telemetry); err != nil {
+			return fmt.Errorf("storage.telemetry: %w", err)
+		}
+	}
+	if raw, ok := fields["control"]; ok {
+		c := DefaultControlStorage()
+		if err := decodeStrict(raw, &c); err != nil {
+			return fmt.Errorf("storage.control: %w", err)
+		}
+		s.Control = &c
+	}
+	return nil
+}
+
+func decodeStrict(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
 }
 
 type MongoDB struct {
@@ -111,6 +219,19 @@ type RetentionDays struct {
 	Error   int `json:"error"`
 	Warning int `json:"warning"`
 	Info    int `json:"info"`
+}
+
+// Auth configures sign-in sessions and API key handling.
+type Auth struct {
+	// KeyCacheTTL is how long a looked-up API key is trusted before it is
+	// read again, so it bounds how long a revoked key keeps working.
+	KeyCacheTTL Duration `json:"key_cache_ttl"`
+	// SessionIdleTimeout signs a browser out after this much inactivity.
+	SessionIdleTimeout Duration `json:"session_idle_timeout"`
+	// SessionAbsoluteTimeout signs a browser out this long after sign-in.
+	SessionAbsoluteTimeout Duration `json:"session_absolute_timeout"`
+	// AuditRetentionDays is how long audit log entries are kept.
+	AuditRetentionDays int `json:"audit_retention_days"`
 }
 
 type Log struct {
@@ -147,17 +268,37 @@ func Default() Config {
 			"cookie", "api_key", "apikey", "credential",
 		}},
 		Storage: Storage{
-			Type: StorageMongoDB,
-			MongoDB: MongoDB{
-				Database:       "observeflow",
-				Collection:     "events",
-				WriteConcern:   "majority",
-				ConnectTimeout: Duration(10 * time.Second),
-				MaxPoolSize:    100,
+			Telemetry: TelemetryStorage{
+				Type: StorageMongoDB,
+				MongoDB: MongoDB{
+					Database:       "observeflow",
+					Collection:     "events",
+					WriteConcern:   "majority",
+					ConnectTimeout: Duration(10 * time.Second),
+					MaxPoolSize:    100,
+				},
+				RetentionDays: RetentionDays{Error: 90, Warning: 90, Info: 14},
 			},
-			RetentionDays: RetentionDays{Error: 90, Warning: 90, Info: 14},
+		},
+		Auth: Auth{
+			KeyCacheTTL:            Duration(30 * time.Second),
+			SessionIdleTimeout:     Duration(12 * time.Hour),
+			SessionAbsoluteTimeout: Duration(30 * 24 * time.Hour),
+			AuditRetentionDays:     365,
 		},
 		Log: Log{Level: "info"},
+	}
+}
+
+// DefaultControlStorage returns the settings storage.control starts from.
+func DefaultControlStorage() ControlStorage {
+	return ControlStorage{
+		Type: StorageMongoDB,
+		MongoDB: ControlMongoDB{
+			WriteConcern:   "majority",
+			ConnectTimeout: Duration(10 * time.Second),
+			MaxPoolSize:    50,
+		},
 	}
 }
 
@@ -175,8 +316,18 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// Parse decodes and validates a configuration file's contents.
+// Parse decodes and validates a configuration file's contents. ${NAME} in
+// the file is replaced by the environment variable NAME.
 func Parse(data []byte) (*Config, error) {
+	return ParseWithEnv(data, os.LookupEnv)
+}
+
+// ParseWithEnv is Parse with the environment supplied by lookup.
+func ParseWithEnv(data []byte, lookup func(string) (string, bool)) (*Config, error) {
+	data, err := expandEnv(data, lookup)
+	if err != nil {
+		return nil, err
+	}
 	cfg := Default()
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -186,10 +337,63 @@ func Parse(data []byte) (*Config, error) {
 	if dec.More() {
 		return nil, errors.New("invalid JSON: unexpected data after the top-level object")
 	}
+	cfg.resolve()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// resolve fills settings that default to other settings, and records
+// deprecation warnings.
+func (c *Config) resolve() {
+	t := c.Storage.Telemetry
+	if c.Storage.Control == nil {
+		ctl := DefaultControlStorage()
+		if t.Type == StorageDevLog {
+			ctl.Type = StorageMemory
+		}
+		c.Storage.Control = &ctl
+	}
+	if ctl := c.Storage.Control; ctl.Type == StorageMongoDB {
+		if ctl.MongoDB.URI == "" && t.Type == StorageMongoDB {
+			ctl.MongoDB.URI = t.MongoDB.URI
+		}
+		if ctl.MongoDB.Database == "" {
+			ctl.MongoDB.Database = "observeflow"
+			if t.Type == StorageMongoDB {
+				ctl.MongoDB.Database = t.MongoDB.Database
+			}
+		}
+	}
+	if c.Storage.LegacyLayout {
+		c.Warnings = append(c.Warnings, "storage.type, storage.mongodb and storage.retention_days are deprecated: move them under storage.telemetry")
+	}
+}
+
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expandEnv replaces ${NAME} with the value of NAME, escaped for a JSON
+// string, so a value can never change the file's structure. A reference to
+// an unset variable is an error rather than an empty string.
+func expandEnv(data []byte, lookup func(string) (string, bool)) ([]byte, error) {
+	var missing []string
+	out := envRef.ReplaceAllFunc(data, func(ref []byte) []byte {
+		name := string(ref[2 : len(ref)-1])
+		v, ok := lookup(name)
+		if !ok {
+			if !slices.Contains(missing, name) {
+				missing = append(missing, name)
+			}
+			return ref
+		}
+		quoted, _ := json.Marshal(v)
+		return quoted[1 : len(quoted)-1]
+	})
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("environment variables not set: %s", strings.Join(missing, ", "))
+	}
+	return out, nil
 }
 
 // Validate reports every problem in the configuration at once.
@@ -244,7 +448,6 @@ func (c *Config) Validate() error {
 		check(f != "", "redaction.filters[%d] is empty", i)
 	}
 
-	check(len(c.APIKeys) > 0, "api_keys needs at least one key; create one with `observeflow keygen`")
 	ids := make(map[string]bool)
 	hashes := make(map[string]bool)
 	for i, k := range c.APIKeys {
@@ -258,23 +461,45 @@ func (c *Config) Validate() error {
 		hashes[k.SHA256] = true
 	}
 
-	st := c.Storage
-	switch st.Type {
+	t := c.Storage.Telemetry
+	switch t.Type {
 	case StorageMongoDB:
-		m := st.MongoDB
-		check(m.URI != "", "storage.mongodb.uri is required")
-		check(m.Database != "", "storage.mongodb.database is required")
-		check(m.Collection != "", "storage.mongodb.collection is required")
-		check(validWriteConcern(m.WriteConcern), `storage.mongodb.write_concern must be "majority" or a positive number`)
-		check(m.ConnectTimeout > 0, "storage.mongodb.connect_timeout must be positive")
-		check(m.MaxPoolSize > 0, "storage.mongodb.max_pool_size must be positive")
+		m := t.MongoDB
+		check(m.URI != "", "storage.telemetry.mongodb.uri is required")
+		check(m.Database != "", "storage.telemetry.mongodb.database is required")
+		check(m.Collection != "", "storage.telemetry.mongodb.collection is required")
+		check(validWriteConcern(m.WriteConcern), `storage.telemetry.mongodb.write_concern must be "majority" or a positive number`)
+		check(m.ConnectTimeout > 0, "storage.telemetry.mongodb.connect_timeout must be positive")
+		check(m.MaxPoolSize > 0, "storage.telemetry.mongodb.max_pool_size must be positive")
 	case StorageDevLog:
-		check(!production, "storage.type %q is not allowed when environment is %q", StorageDevLog, Production)
+		check(!production, "storage.telemetry.type %q is not allowed when environment is %q", StorageDevLog, Production)
 	default:
-		errs = append(errs, fmt.Errorf("storage.type must be %q or %q", StorageMongoDB, StorageDevLog))
+		errs = append(errs, fmt.Errorf("storage.telemetry.type must be %q or %q", StorageMongoDB, StorageDevLog))
 	}
-	rd := st.RetentionDays
-	check(rd.Error > 0 && rd.Warning > 0 && rd.Info > 0, "storage.retention_days must be positive for error, warning and info")
+	rd := t.RetentionDays
+	check(rd.Error > 0 && rd.Warning > 0 && rd.Info > 0, "storage.telemetry.retention_days must be positive for error, warning and info")
+
+	if ctl := c.Storage.Control; ctl != nil {
+		switch ctl.Type {
+		case StorageMongoDB:
+			m := ctl.MongoDB
+			check(m.URI != "", "storage.control.mongodb.uri is required (it defaults to the telemetry uri when telemetry uses mongodb)")
+			check(m.Database != "", "storage.control.mongodb.database is required")
+			check(validWriteConcern(m.WriteConcern), `storage.control.mongodb.write_concern must be "majority" or a positive number`)
+			check(m.ConnectTimeout > 0, "storage.control.mongodb.connect_timeout must be positive")
+			check(m.MaxPoolSize > 0, "storage.control.mongodb.max_pool_size must be positive")
+		case StorageMemory:
+			check(!production, "storage.control.type %q is not allowed when environment is %q", StorageMemory, Production)
+		default:
+			errs = append(errs, fmt.Errorf("storage.control.type must be %q or %q", StorageMongoDB, StorageMemory))
+		}
+	}
+
+	a := c.Auth
+	check(a.KeyCacheTTL > 0, "auth.key_cache_ttl must be positive")
+	check(a.SessionIdleTimeout > 0, "auth.session_idle_timeout must be positive")
+	check(a.SessionAbsoluteTimeout >= a.SessionIdleTimeout, "auth.session_absolute_timeout must be at least auth.session_idle_timeout")
+	check(a.AuditRetentionDays > 0, "auth.audit_retention_days must be positive")
 
 	var level slog.Level
 	check(level.UnmarshalText([]byte(c.Log.Level)) == nil, "log.level must be debug, info, warn or error")
