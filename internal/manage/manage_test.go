@@ -487,8 +487,13 @@ func TestAuditTrail(t *testing.T) {
 	owner, org := e.admin()
 	ctx := t.Context()
 	p, _ := e.svc.CreateProject(ctx, owner, org.ID, "Platform", "")
-	_, _ = e.svc.UpdateProject(ctx, owner, org.ID, p.ID, nil, new("Renamed platform description"[0:7]))
-	_ = e.svc.DeleteProject(ctx, owner, org.ID, p.ID, p.Slug)
+	desc := "Renamed"
+	if _, err := e.svc.UpdateProject(ctx, owner, org.ID, p.ID, nil, &desc); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.DeleteProject(ctx, owner, org.ID, p.ID, p.Slug); err != nil {
+		t.Fatal(err)
+	}
 	entries, err := e.svc.ListAudit(ctx, owner, org.ID, "", 10)
 	if err != nil {
 		t.Fatal(err)

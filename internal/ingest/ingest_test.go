@@ -10,7 +10,8 @@ import (
 	"time"
 	"uuid"
 
-	"connectrpc.com/connect/v2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -195,37 +196,37 @@ func TestNotifyRequestErrors(t *testing.T) {
 		name string
 		ctx  context.Context
 		req  func() *observeflowv1.NotifyRequest
-		want connect.Code
+		want codes.Code
 	}{
-		{"no credentials", context.Background(), func() *observeflowv1.NotifyRequest { return newRequest(newEvent()) }, connect.CodeUnauthenticated},
+		{"no credentials", context.Background(), func() *observeflowv1.NotifyRequest { return newRequest(newEvent()) }, codes.Unauthenticated},
 		{"no source", authed(), func() *observeflowv1.NotifyRequest {
 			return &observeflowv1.NotifyRequest{Events: []*observeflowv1.Event{newEvent()}}
-		}, connect.CodeInvalidArgument},
+		}, codes.InvalidArgument},
 		{"bad service name", authed(), func() *observeflowv1.NotifyRequest {
 			r := newRequest(newEvent())
 			r.Source.Service = "booking api"
 			return r
-		}, connect.CodeInvalidArgument},
+		}, codes.InvalidArgument},
 		{"bad environment", authed(), func() *observeflowv1.NotifyRequest {
 			r := newRequest(newEvent())
 			r.Source.Environment = "prod/eu"
 			return r
-		}, connect.CodeInvalidArgument},
+		}, codes.InvalidArgument},
 		{"long hostname", authed(), func() *observeflowv1.NotifyRequest {
 			r := newRequest(newEvent())
 			r.Source.Hostname = strings.Repeat("h", maxSourceFieldLength+1)
 			return r
-		}, connect.CodeInvalidArgument},
-		{"no events", authed(), func() *observeflowv1.NotifyRequest { return newRequest() }, connect.CodeInvalidArgument},
+		}, codes.InvalidArgument},
+		{"no events", authed(), func() *observeflowv1.NotifyRequest { return newRequest() }, codes.InvalidArgument},
 		{"too many events", authed(), func() *observeflowv1.NotifyRequest {
 			return newRequest(newEvent(), newEvent(), newEvent(), newEvent(), newEvent(), newEvent())
-		}, connect.CodeInvalidArgument},
+		}, codes.InvalidArgument},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svc, store := newService(testOptions())
 			_, err := svc.Notify(tt.ctx, tt.req())
-			if code := connect.CodeOf(err); code != tt.want {
+			if code := status.Code(err); code != tt.want {
 				t.Errorf("code = %v (%v), want %v", code, err, tt.want)
 			}
 			if store.Count("booking") != 0 {
@@ -244,8 +245,8 @@ func TestNotifyRateLimit(t *testing.T) {
 		t.Fatalf("within the limit: %v", err)
 	}
 	_, err := svc.Notify(authed(), newRequest(newEvent()))
-	if connect.CodeOf(err) != connect.CodeResourceExhausted {
-		t.Errorf("over the limit: code = %v, want ResourceExhausted", connect.CodeOf(err))
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("over the limit: code = %v, want ResourceExhausted", status.Code(err))
 	}
 	if n := store.Count("booking"); n != 2 {
 		t.Errorf("stored %d events, want 2", n)
@@ -257,12 +258,11 @@ func TestNotifyStorageFailure(t *testing.T) {
 	store.FailWith(errors.New("mongo: connection refused to 10.0.0.5"))
 
 	_, err := svc.Notify(authed(), newRequest(newEvent()))
-	if connect.CodeOf(err) != connect.CodeUnavailable {
-		t.Fatalf("code = %v, want Unavailable", connect.CodeOf(err))
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("code = %v, want Unavailable", status.Code(err))
 	}
-	var cerr *connect.Error
-	if !errors.As(err, &cerr) || strings.Contains(cerr.Message(), "10.0.0.5") {
-		t.Errorf("client-facing message %q leaks the storage error", cerr.Message())
+	if strings.Contains(status.Convert(err).Message(), "10.0.0.5") {
+		t.Errorf("client-facing message leaks the storage error")
 	}
 }
 
@@ -348,7 +348,7 @@ func TestNotifyLegacyKeyNeedsService(t *testing.T) {
 	svc, _ := newService(testOptions())
 	req := newRequest(newEvent())
 	req.Source.Service = ""
-	if _, err := svc.Notify(authed(), req); connect.CodeOf(err) != connect.CodeInvalidArgument {
+	if _, err := svc.Notify(authed(), req); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("legacy key without source.service: %v, want InvalidArgument", err)
 	}
 }

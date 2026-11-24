@@ -23,6 +23,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 	"github.com/ObserveFlow/observeflow-server/internal/config"
 	"github.com/ObserveFlow/observeflow-server/internal/manage"
@@ -101,17 +103,63 @@ func New(o Options) (*Server, error) {
 	return s, nil
 }
 
-// Mount registers every route on mux.
-func (s *Server) Mount(mux *http.ServeMux) {
+// Register attaches every route to the Gin engine.
+func (s *Server) Register(engine *gin.Engine) {
+	engine.Use(s.prefixMiddleware)
+	g := engine.Group(Prefix)
 	for _, rt := range s.routes {
-		mux.Handle(rt.method+" "+Prefix+rt.path, s.wrap(rt))
+		path := ginPath(rt.path)
+		h := s.ginWrap(rt)
+		switch rt.method {
+		case http.MethodGet:
+			g.GET(path, h)
+		case http.MethodPost:
+			g.POST(path, h)
+		case http.MethodPut:
+			g.PUT(path, h)
+		case http.MethodPatch:
+			g.PATCH(path, h)
+		case http.MethodDelete:
+			g.DELETE(path, h)
+		}
 	}
-	// Preflight requests from allowed cross-origin dashboards, and a JSON 404
-	// for unknown API paths instead of the UI's index page.
-	mux.HandleFunc("OPTIONS "+Prefix+"/", s.preflight)
-	mux.HandleFunc(Prefix+"/", func(w http.ResponseWriter, r *http.Request) {
-		s.writeError(w, r, &manage.Error{Kind: manage.KindNotFound, Code: "not_found", Message: "no such API endpoint"})
-	})
+}
+
+// HandleNotFound writes the management API's JSON 404 envelope.
+func (s *Server) HandleNotFound(c *gin.Context) {
+	s.writeGinError(c, &manage.Error{Kind: manage.KindNotFound, Code: "not_found", Message: "no such API endpoint"})
+}
+
+func (s *Server) prefixMiddleware(c *gin.Context) {
+	if !strings.HasPrefix(c.Request.URL.Path, Prefix) {
+		c.Next()
+		return
+	}
+	if c.Request.Method == http.MethodOptions {
+		s.ginPreflight(c)
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
+func ginPath(path string) string {
+	var b strings.Builder
+	for i := 0; i < len(path); i++ {
+		if path[i] == '{' {
+			j := strings.IndexByte(path[i:], '}')
+			if j < 0 {
+				b.WriteString(path[i:])
+				break
+			}
+			b.WriteByte(':')
+			b.WriteString(path[i+1 : i+j])
+			i += j
+			continue
+		}
+		b.WriteByte(path[i])
+	}
+	return b.String()
 }
 
 type authLevel int
@@ -138,18 +186,17 @@ type route struct {
 // call is one request in flight.
 type call struct {
 	s     *Server
-	w     http.ResponseWriter
-	r     *http.Request
+	gin   *gin.Context
 	req   manage.Request
 	actor manage.Actor
 }
 
-func (c *call) param(name string) string { return c.r.PathValue(name) }
+func (c *call) param(name string) string { return c.gin.Param(name) }
 
 // decode reads a JSON body into v, rejecting unknown fields. An empty body
 // leaves v as it is, for endpoints whose body is optional.
 func (c *call) decode(v any) error {
-	body, err := io.ReadAll(c.r.Body)
+	body, err := io.ReadAll(c.gin.Request.Body)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
@@ -176,11 +223,12 @@ func badRequest(msg string) error {
 }
 
 func (c *call) setSession(token string) {
-	http.SetCookie(c.w, &http.Cookie{Name: c.s.cookie, Value: token, Path: "/", HttpOnly: true, Secure: c.s.secure, SameSite: http.SameSiteLaxMode})
+	c.gin.SetSameSite(http.SameSiteLaxMode)
+	c.gin.SetCookie(c.s.cookie, token, 0, "/", "", c.s.secure, true)
 }
 
 func (c *call) clearSession() {
-	http.SetCookie(c.w, &http.Cookie{Name: c.s.cookie, Value: "", Path: "/", HttpOnly: true, Secure: c.s.secure, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+	c.gin.SetCookie(c.s.cookie, "", -1, "/", "", c.s.secure, true)
 }
 
 // limitEmail applies the per-account sign-in limit.
@@ -197,42 +245,45 @@ func (e *rateLimitError) Error() string { return "rate limited" }
 
 func rateLimited(retry time.Duration) error { return &rateLimitError{retry: retry} }
 
-func (s *Server) wrap(rt route) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func (s *Server) ginWrap(rt route) gin.HandlerFunc {
+	return func(gc *gin.Context) {
 		start := time.Now()
+		r := gc.Request
 		reqID := r.Header.Get("X-Request-ID")
 		if len(reqID) == 0 || len(reqID) > 64 {
 			b := make([]byte, 8)
 			_, _ = rand.Read(b)
 			reqID = hex.EncodeToString(b)
 		}
-		w.Header().Set("X-Request-ID", reqID)
-		w.Header().Set("Cache-Control", "no-store")
-		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
-		c := &call{s: s, w: sw, r: r, req: manage.Request{IP: s.clientIP(r), UserAgent: r.UserAgent(), BaseURL: s.baseURL(r)}}
+		gc.Header("X-Request-ID", reqID)
+		gc.Header("Cache-Control", "no-store")
+		c := &call{s: s, gin: gc, req: manage.Request{IP: s.clientIP(r), UserAgent: r.UserAgent(), BaseURL: s.baseURL(r)}}
 		err := s.serve(c, rt)
 		if err != nil {
-			s.writeError(sw, r, err)
+			s.writeGinError(gc, err)
 		}
-		attrs := []any{"method", r.Method, "route", rt.path, "status", sw.status, "duration", time.Since(start).String(), "request_id", reqID, "ip", c.req.IP}
+		status := gc.Writer.Status()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		attrs := []any{"method", r.Method, "route", rt.path, "status", status, "duration", time.Since(start).String(), "request_id", reqID, "ip", c.req.IP}
 		if c.actor.User.ID != "" {
 			attrs = append(attrs, "user_id", c.actor.User.ID)
 		}
 		switch {
-		case sw.status == http.StatusNotImplemented:
-			// Endpoints whose backing store is not built yet: expected, not a fault.
+		case status == http.StatusNotImplemented:
 			s.logger.Debug("api request not implemented", attrs...)
-		case sw.status >= 500:
+		case status >= 500:
 			s.logger.Error("api request failed", append(attrs, "error", err)...)
 		default:
 			s.logger.Debug("api request", attrs...)
 		}
-	})
+	}
 }
 
 func (s *Server) serve(c *call, rt route) error {
-	r := c.r
-	s.cors(c.w, r)
+	r := c.gin.Request
+	s.ginCORS(c.gin)
 	if strings.HasPrefix(strings.ToLower(r.Header.Get("Authorization")), "bearer ") {
 		return &manage.Error{Kind: manage.KindUnauthenticated, Code: "unauthenticated", Message: "API keys only work for sending telemetry; sign in to use the management API"}
 	}
@@ -270,10 +321,10 @@ func (s *Server) serve(c *call, rt route) error {
 		status = http.StatusOK
 	}
 	if body == nil {
-		c.w.WriteHeader(http.StatusNoContent)
+		c.gin.Status(http.StatusNoContent)
 		return nil
 	}
-	writeJSON(c.w, status, body)
+	c.gin.JSON(status, body)
 	return nil
 }
 
@@ -309,30 +360,29 @@ func (s *Server) originAllowed(r *http.Request, origin string) bool {
 	return slices.Contains(s.allowedOrigins, origin)
 }
 
-// cors answers allowed cross-origin dashboards; same-origin needs nothing.
-func (s *Server) cors(w http.ResponseWriter, r *http.Request) {
-	origin := r.Header.Get("Origin")
+func (s *Server) ginCORS(c *gin.Context) {
+	origin := c.GetHeader("Origin")
 	if origin == "" || !slices.Contains(s.allowedOrigins, origin) {
 		return
 	}
-	h := w.Header()
+	h := c.Writer.Header()
 	h.Set("Access-Control-Allow-Origin", origin)
 	h.Set("Access-Control-Allow-Credentials", "true")
 	h.Set("Access-Control-Expose-Headers", "X-Request-ID, Retry-After")
 	h.Add("Vary", "Origin")
 }
 
-func (s *Server) preflight(w http.ResponseWriter, r *http.Request) {
-	origin := r.Header.Get("Origin")
+func (s *Server) ginPreflight(c *gin.Context) {
+	origin := c.GetHeader("Origin")
 	if origin == "" || !slices.Contains(s.allowedOrigins, origin) {
-		w.WriteHeader(http.StatusForbidden)
+		c.Status(http.StatusForbidden)
 		return
 	}
-	s.cors(w, r)
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Request-ID")
-	w.Header().Set("Access-Control-Max-Age", "600")
-	w.WriteHeader(http.StatusNoContent)
+	s.ginCORS(c)
+	c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
+	c.Header("Access-Control-Allow-Headers", "Content-Type, X-Request-ID")
+	c.Header("Access-Control-Max-Age", "600")
+	c.Status(http.StatusNoContent)
 }
 
 func (s *Server) fromTrusted(r *http.Request) bool {
@@ -411,33 +461,22 @@ var kindStatus = map[manage.Kind]int{
 	manage.KindNotImplemented:  http.StatusNotImplemented,
 }
 
-func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
+func (s *Server) writeGinError(c *gin.Context, err error) {
 	var me *manage.Error
 	var rl *rateLimitError
 	switch {
 	case errors.As(err, &rl):
-		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(rl.retry.Seconds()))))
-		writeJSON(w, http.StatusTooManyRequests, ErrorBody{Error: ErrorDetail{Code: "rate_limited", Message: "too many attempts; try again shortly"}})
+		c.Header("Retry-After", strconv.Itoa(int(math.Ceil(rl.retry.Seconds()))))
+		c.JSON(http.StatusTooManyRequests, ErrorBody{Error: ErrorDetail{Code: "rate_limited", Message: "too many attempts; try again shortly"}})
 	case errors.As(err, &me):
 		status := kindStatus[me.Kind]
 		if status == 0 {
 			status = http.StatusInternalServerError
 		}
-		writeJSON(w, status, ErrorBody{Error: ErrorDetail{Code: me.Code, Message: me.Message, Fields: me.Fields}})
-	case errors.Is(err, r.Context().Err()) && r.Context().Err() != nil:
-		// The client went away; nothing useful to write.
-		w.WriteHeader(499)
+		c.JSON(status, ErrorBody{Error: ErrorDetail{Code: me.Code, Message: me.Message, Fields: me.Fields}})
+	case errors.Is(err, c.Request.Context().Err()) && c.Request.Context().Err() != nil:
+		c.Status(499)
 	default:
-		writeJSON(w, http.StatusInternalServerError, ErrorBody{Error: ErrorDetail{Code: "internal", Message: "something went wrong; the request ID in the X-Request-ID header identifies it in the server log"}})
+		c.JSON(http.StatusInternalServerError, ErrorBody{Error: ErrorDetail{Code: "internal", Message: "something went wrong; the request ID in the X-Request-ID header identifies it in the server log"}})
 	}
-}
-
-type statusWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusWriter) WriteHeader(code int) {
-	w.status = code
-	w.ResponseWriter.WriteHeader(code)
 }

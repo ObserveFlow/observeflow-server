@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/ObserveFlow/observeflow-server/internal/config"
 	"github.com/ObserveFlow/observeflow-server/internal/manage"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control/memory"
@@ -30,9 +32,17 @@ func testServer(t *testing.T, mc config.Management) (*httptest.Server, *Server) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	api.Mount(mux)
-	ts := httptest.NewServer(mux)
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	api.Register(engine)
+	engine.NoRoute(func(c *gin.Context) {
+		if strings.HasPrefix(c.Request.URL.Path, Prefix) {
+			api.HandleNotFound(c)
+			return
+		}
+		c.Status(http.StatusNotFound)
+	})
+	ts := httptest.NewServer(engine)
 	t.Cleanup(ts.Close)
 	return ts, api
 }
@@ -363,14 +373,20 @@ func TestUIHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
 	ts, api := testServer(t, config.Management{})
-	_ = api
-	mux := http.NewServeMux()
-	api.Mount(mux)
-	mux.Handle("/", ui)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
 	_ = ts
+	api.Register(engine)
+	engine.NoRoute(func(c *gin.Context) {
+		if strings.HasPrefix(c.Request.URL.Path, Prefix) {
+			api.HandleNotFound(c)
+			return
+		}
+		gin.WrapH(ui)(c)
+	})
+	srv := httptest.NewServer(engine)
+	defer srv.Close()
 	get := func(p string) (int, string, http.Header) {
 		res, err := http.Get(srv.URL + p)
 		if err != nil {

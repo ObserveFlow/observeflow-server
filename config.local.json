@@ -1,0 +1,13 @@
+{
+    "environment": "development",
+    "server": { "listen_address": "127.0.0.1:8080", "insecure": true },
+    "storage": {
+      "telemetry": { "type": "devlog" },
+      "control": { "type": "memory" }
+    },
+    "management": {
+      "ui_dir": "/home/navjot/study/observeflow/observeflow-ui/dist",
+      "allowed_origins": ["http://localhost:5173"]
+    },
+    "log": { "level": "debug" }
+  }

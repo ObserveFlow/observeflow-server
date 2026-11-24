@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connectinprocess"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
 	observeflowv1 "github.com/ObserveFlow/observeflow-proto/observeflow/v1"
-	"github.com/ObserveFlow/observeflow-proto/observeflow/v1/observeflowv1connect"
 	"github.com/ObserveFlow/observeflow-server/internal/config"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
 )
@@ -21,12 +25,12 @@ import (
 // fakeStore is a KeyStore whose contents and failures tests control.
 type fakeStore struct {
 	mu      sync.Mutex
-	keys    map[string]control.APIKey // by hash
+	keys    map[string]control.APIKey
 	scopes  map[string]control.KeyScope
 	down    bool
 	lookups atomic.Int32
 	touched map[control.ID]time.Time
-	block   chan struct{} // when set, lookups wait on it
+	block   chan struct{}
 }
 
 func newFakeStore() *fakeStore {
@@ -94,7 +98,6 @@ func (f *fakeStore) TouchLastUsed(ctx context.Context, seen map[control.ID]time.
 	return nil
 }
 
-// clock is a settable time source.
 type clock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -126,7 +129,6 @@ func TestKeyCacheServesFromMemoryUntilTTL(t *testing.T) {
 	if n := store.lookups.Load(); n != 1 {
 		t.Errorf("control plane read %d times for 5 lookups within the TTL, want 1", n)
 	}
-	// Revocation takes effect once the TTL passes.
 	store.revoke("key-a")
 	if _, err := c.Lookup(t.Context(), "key-a"); err != nil {
 		t.Errorf("revoked key refused before the TTL: %v", err)
@@ -148,7 +150,6 @@ func TestKeyCacheRemembersUnknownKeysBriefly(t *testing.T) {
 	if n := store.lookups.Load(); n != 1 {
 		t.Errorf("unknown key read %d times, want 1", n)
 	}
-	// A key created after it was looked up works once the negative TTL passes.
 	store.add("nope", scopeA)
 	clk.add(6 * time.Second)
 	if _, err := c.Lookup(t.Context(), "nope"); err != nil {
@@ -216,14 +217,11 @@ func TestKeyCacheConfigKeys(t *testing.T) {
 	if err != nil || !got.Legacy || got.Project != "booking" || got.OrgID != "" {
 		t.Errorf("config key = %+v, %v; want a legacy scope for project booking", got, err)
 	}
-	// Imported into the control plane, then revoked there: refused even though
-	// the config file still lists it.
 	store.add("imported-key", scopeA)
 	store.revoke("imported-key")
 	if _, err := c.Lookup(t.Context(), "imported-key"); !errors.Is(err, ErrUnknownKey) {
 		t.Errorf("revoked imported key = %v, want ErrUnknownKey", err)
 	}
-	// A nil store serves only config keys.
 	only := newCache(nil, clk, config.APIKey{ID: "k", Project: "p", SHA256: Hash("k")})
 	if _, err := only.Lookup(t.Context(), "k"); err != nil {
 		t.Errorf("config key without a store: %v", err)
@@ -282,7 +280,6 @@ func TestRateLimiter(t *testing.T) {
 	if !r.Allow("payments", 10) {
 		t.Error("projects share a limiter")
 	}
-	// Idle limiters are dropped.
 	now := time.Now()
 	r.now = func() time.Time { return now.Add(time.Hour) }
 	r.Allow("booking", 1)
@@ -309,15 +306,14 @@ func TestGenerate(t *testing.T) {
 	}
 }
 
-// scopeEcho returns the authenticated project in the response.
 type scopeEcho struct {
-	observeflowv1connect.UnimplementedObserveFlowServiceHandler
+	observeflowv1.UnimplementedObserveFlowServiceServer
 }
 
 func (scopeEcho) Notify(ctx context.Context, _ *observeflowv1.NotifyRequest) (*observeflowv1.NotifyResponse, error) {
 	scope, ok := FromContext(ctx)
 	if !ok {
-		return nil, connect.NewError(connect.CodeInternal, "no scope in context")
+		return nil, status.Error(codes.Internal, "no scope in context")
 	}
 	return &observeflowv1.NotifyResponse{Rejections: []*observeflowv1.Rejection{{Detail: scope.Project + "/" + scope.Service}}}, nil
 }
@@ -329,17 +325,29 @@ func TestInterceptor(t *testing.T) {
 	pub.KeyID, pub.Kind, pub.AllowedOrigins = "key-pub", control.KeyPublic, []string{"https://app.example.com"}
 	store.add("public-key", pub)
 	cache := newCache(store, clk)
-	server := connect.NewServer(Interceptor(cache))
-	observeflowv1connect.RegisterObserveFlowServiceHandler(server, scopeEcho{})
-	client := observeflowv1connect.NewObserveFlowServiceClient(connect.NewClient(connectinprocess.New(server)))
+
+	const bufSize = 1024 * 1024
+	lis := bufconn.Listen(bufSize)
+	gs := grpc.NewServer(grpc.UnaryInterceptor(UnaryInterceptor(cache)))
+	observeflowv1.RegisterObserveFlowServiceServer(gs, &scopeEcho{})
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+
+	dial := func(ctx context.Context, _ string) (net.Conn, error) { return lis.Dial() }
+	conn, err := grpc.DialContext(t.Context(), "bufnet", grpc.WithContextDialer(dial), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	client := observeflowv1.NewObserveFlowServiceClient(conn)
 
 	call := func(auth, origin string) (*observeflowv1.NotifyResponse, error) {
-		ctx, info := connect.NewClientContext(t.Context())
+		ctx := t.Context()
 		if auth != "" {
-			info.RequestHeader().Set("Authorization", auth)
+			ctx = metadata.AppendToOutgoingContext(ctx, "authorization", auth)
 		}
 		if origin != "" {
-			info.RequestHeader().Set("Origin", origin)
+			ctx = metadata.AppendToOutgoingContext(ctx, "origin", origin)
 		}
 		return client.Notify(ctx, &observeflowv1.NotifyRequest{})
 	}
@@ -352,20 +360,20 @@ func TestInterceptor(t *testing.T) {
 		t.Errorf("handler saw %q, want booking/api", got)
 	}
 	for _, header := range []string{"", "Bearer wrong", "Basic secret-key"} {
-		if _, err := call(header, ""); connect.CodeOf(err) != connect.CodeUnauthenticated {
-			t.Errorf("header %q: code = %v, want Unauthenticated", header, connect.CodeOf(err))
+		if _, err := call(header, ""); status.Code(err) != codes.Unauthenticated {
+			t.Errorf("header %q: code = %v, want Unauthenticated", header, status.Code(err))
 		}
 	}
 	if _, err := call("Bearer public-key", "https://app.example.com"); err != nil {
 		t.Errorf("public key from an allowed origin: %v", err)
 	}
 	for _, origin := range []string{"", "https://evil.example.com"} {
-		if _, err := call("Bearer public-key", origin); connect.CodeOf(err) != connect.CodePermissionDenied {
-			t.Errorf("public key from origin %q: code = %v, want PermissionDenied", origin, connect.CodeOf(err))
+		if _, err := call("Bearer public-key", origin); status.Code(err) != codes.PermissionDenied {
+			t.Errorf("public key from origin %q: code = %v, want PermissionDenied", origin, status.Code(err))
 		}
 	}
 	store.down = true
-	if _, err := call("Bearer unseen-key", ""); connect.CodeOf(err) != connect.CodeUnavailable {
-		t.Errorf("unseen key during an outage: code = %v, want Unavailable", connect.CodeOf(err))
+	if _, err := call("Bearer unseen-key", ""); status.Code(err) != codes.Unavailable {
+		t.Errorf("unseen key during an outage: code = %v, want Unavailable", status.Code(err))
 	}
 }

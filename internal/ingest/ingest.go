@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"connectrpc.com/connect/v2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	observeflowv1 "github.com/ObserveFlow/observeflow-proto/observeflow/v1"
-	"github.com/ObserveFlow/observeflow-proto/observeflow/v1/observeflowv1connect"
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 	"github.com/ObserveFlow/observeflow-server/internal/event"
 )
@@ -45,7 +45,7 @@ type Options struct {
 }
 
 type Service struct {
-	observeflowv1connect.UnimplementedObserveFlowServiceHandler
+	observeflowv1.UnimplementedObserveFlowServiceServer
 
 	processor Processor
 	opts      Options
@@ -64,7 +64,7 @@ func NewService(processor Processor, opts Options) *Service {
 func (s *Service) Notify(ctx context.Context, req *observeflowv1.NotifyRequest) (*observeflowv1.NotifyResponse, error) {
 	key, ok := auth.FromContext(ctx)
 	if !ok {
-		return nil, connect.NewError(connect.CodeUnauthenticated, "missing credentials")
+		return nil, status.Error(codes.Unauthenticated, "missing credentials")
 	}
 	source, err := convertSource(req.GetSource(), key.Legacy)
 	if err != nil {
@@ -86,9 +86,9 @@ func (s *Service) Notify(ctx context.Context, req *observeflowv1.NotifyRequest) 
 	n := len(req.GetEvents())
 	switch {
 	case n == 0:
-		return nil, connect.NewError(connect.CodeInvalidArgument, "request has no events")
+		return nil, status.Error(codes.InvalidArgument, "request has no events")
 	case n > s.opts.MaxEventsPerRequest:
-		return nil, connect.Errorf(connect.CodeInvalidArgument,
+		return nil, status.Errorf(codes.InvalidArgument,
 			"request has %d events, the limit is %d", n, s.opts.MaxEventsPerRequest)
 	}
 	limitKey := key.ProjectID
@@ -97,7 +97,7 @@ func (s *Service) Notify(ctx context.Context, req *observeflowv1.NotifyRequest) 
 	}
 	if !s.opts.RateLimiter.Allow(limitKey, n) {
 		s.opts.Logger.Warn("rate limit exceeded", "project", key.Project, "service", source.Service, "events", n)
-		return nil, connect.Errorf(connect.CodeResourceExhausted, "rate limit exceeded for project %q", key.Project)
+		return nil, status.Errorf(codes.ResourceExhausted, "rate limit exceeded for project %q", key.Project)
 	}
 
 	now := s.opts.Now().UTC()
@@ -136,13 +136,12 @@ func (s *Service) Notify(ctx context.Context, req *observeflowv1.NotifyRequest) 
 		cancel()
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				// The client gave up; connect reports this as Canceled or
-				// DeadlineExceeded.
+				// The client gave up; gRPC reports this as Canceled or DeadlineExceeded.
 				return nil, ctxErr
 			}
 			s.opts.Logger.Error("storing events failed",
 				"project", key.Project, "service", source.Service, "events", len(accepted), "error", err)
-			return nil, connect.NewError(connect.CodeUnavailable, "events could not be stored").WithCause(err)
+			return nil, status.Error(codes.Unavailable, "events could not be stored")
 		}
 	}
 
@@ -172,15 +171,15 @@ func convertSource(src *observeflowv1.Source, legacy bool) (event.Source, error)
 		SDKVersion:     src.GetSdkVersion(),
 	}
 	if legacy && !event.ValidName(s.Service) {
-		return s, connect.NewError(connect.CodeInvalidArgument,
+		return s, status.Error(codes.InvalidArgument,
 			"source.service is required: 1 to 100 letters, digits, '.', '_' or '-'")
 	}
 	if s.Service != "" && !event.ValidName(s.Service) {
-		return s, connect.NewError(connect.CodeInvalidArgument,
+		return s, status.Error(codes.InvalidArgument,
 			"source.service must be 1 to 100 letters, digits, '.', '_' or '-'")
 	}
 	if s.Environment != "" && !event.ValidName(s.Environment) {
-		return s, connect.NewError(connect.CodeInvalidArgument,
+		return s, status.Error(codes.InvalidArgument,
 			"source.environment must be 1 to 100 letters, digits, '.', '_' or '-'")
 	}
 	for _, f := range []struct{ name, value string }{
@@ -192,7 +191,7 @@ func convertSource(src *observeflowv1.Source, legacy bool) (event.Source, error)
 		{"sdk_version", s.SDKVersion},
 	} {
 		if len(f.value) > maxSourceFieldLength {
-			return s, connect.Errorf(connect.CodeInvalidArgument,
+			return s, status.Errorf(codes.InvalidArgument,
 				"source.%s is longer than %d bytes", f.name, maxSourceFieldLength)
 		}
 	}

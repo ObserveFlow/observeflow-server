@@ -12,7 +12,10 @@ import (
 	"slices"
 	"strings"
 
-	"connectrpc.com/connect/v2"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
 )
@@ -44,35 +47,40 @@ func FromContext(ctx context.Context) (control.KeyScope, bool) {
 	return scope, ok
 }
 
-// Interceptor rejects calls without a valid "Authorization: Bearer <key>"
-// header, and calls with a public key from an origin the key does not allow.
-// It runs before the request body is read, so unauthenticated clients cannot
-// make the service decode their payloads.
-func Interceptor(keys *KeyCache) connect.ServerInterceptor {
-	return func(next connect.ServerFunc) connect.ServerFunc {
-		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
-			info, ok := connect.CallInfoForServerContext(ctx)
-			if !ok {
-				return connect.NewError(connect.CodeUnauthenticated, "missing credentials")
-			}
-			token, ok := bearerToken(info.RequestHeader().Get("Authorization"))
-			if !ok {
-				return connect.NewError(connect.CodeUnauthenticated, `missing "Authorization: Bearer <api key>" header`)
-			}
-			scope, err := keys.Lookup(ctx, token)
-			switch {
-			case errors.Is(err, ErrUnknownKey):
-				return connect.NewError(connect.CodeUnauthenticated, "invalid API key")
-			case err != nil:
-				// Not the client's fault: tell SDKs to treat it as an outage.
-				return connect.NewError(connect.CodeUnavailable, "API keys cannot be checked right now").WithCause(err)
-			}
-			if scope.Kind == control.KeyPublic && !slices.Contains(scope.AllowedOrigins, info.RequestHeader().Get("Origin")) {
-				return connect.NewError(connect.CodePermissionDenied, "this public API key is not allowed from this origin")
-			}
-			return next(NewContext(ctx, scope), spec, stream)
+// UnaryInterceptor rejects calls without a valid "Authorization: Bearer <key>"
+// metadata value, and calls with a public key from an origin the key does not allow.
+func UnaryInterceptor(keys *KeyCache) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		md, ok := metadata.FromIncomingContext(ctx)
+		if !ok {
+			return nil, status.Error(codes.Unauthenticated, "missing credentials")
+		}
+		token, ok := bearerToken(firstMetadata(md, "authorization"))
+		if !ok {
+			return nil, status.Error(codes.Unauthenticated, `missing "Authorization: Bearer <api key>" metadata`)
+		}
+		scope, err := keys.Lookup(ctx, token)
+		switch {
+		case errors.Is(err, ErrUnknownKey):
+			return nil, status.Error(codes.Unauthenticated, "invalid API key")
+		case err != nil:
+			return nil, status.Error(codes.Unavailable, "API keys cannot be checked right now")
+		}
+		origin := firstMetadata(md, "origin")
+		if scope.Kind == control.KeyPublic && !slices.Contains(scope.AllowedOrigins, origin) {
+			return nil, status.Error(codes.PermissionDenied, "this public API key is not allowed from this origin")
+		}
+		return next(NewContext(ctx, scope), req)
+	}
+}
+
+func firstMetadata(md metadata.MD, key string) string {
+	for _, v := range md.Get(key) {
+		if v != "" {
+			return v
 		}
 	}
+	return ""
 }
 
 func bearerToken(header string) (string, bool) {

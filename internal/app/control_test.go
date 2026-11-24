@@ -2,12 +2,16 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"testing"
 	"time"
 	"uuid"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	observeflowv1 "github.com/ObserveFlow/observeflow-proto/observeflow/v1"
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 	"github.com/ObserveFlow/observeflow-server/internal/config"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
@@ -37,9 +41,16 @@ func controlKey(t *testing.T, store control.Store) (string, control.APIKey) {
 	return apiKey, k
 }
 
-func eventBody(service, environment string) string {
-	return fmt.Sprintf(`{"source": {"service": %q, "environment": %q}, "events": [{"eventId": %q, "timestamp": %q, "severity": "SEVERITY_ERROR", "message": "boom"}]}`,
-		service, environment, uuid.NewV7(), time.Now().UTC().Format(time.RFC3339))
+func eventRequest(service, environment string) *observeflowv1.NotifyRequest {
+	return &observeflowv1.NotifyRequest{
+		Source: &observeflowv1.Source{Service: service, Environment: environment},
+		Events: []*observeflowv1.Event{{
+			EventId:   uuid.NewV7().String(),
+			Timestamp: timestamppb.Now(),
+			Severity:  observeflowv1.Severity_SEVERITY_ERROR,
+			Message:   "boom",
+		}},
+	}
 }
 
 func TestIngestWithControlPlaneKeys(t *testing.T) {
@@ -55,9 +66,9 @@ func TestIngestWithControlPlaneKeys(t *testing.T) {
 	r := serve(t, a)
 
 	// The key decides service and environment, whatever the payload says.
-	status, res := postJSON(t, http.DefaultClient, r.baseURL, apiKey, eventBody("pretender", "staging"))
-	if status != http.StatusOK || res["acceptedCount"] != float64(1) {
-		t.Fatalf("POST with a control plane key: %d %v", status, res)
+	res, err := notifyGRPC(t, r, apiKey, eventRequest("pretender", "staging"))
+	if err != nil || res.GetAcceptedCount() != 1 {
+		t.Fatalf("Notify with a control plane key: %v %+v", err, res)
 	}
 	ev := b.Events()[0]
 	if ev.OrgID != key.OrgID || ev.ProjectID != key.ProjectID || ev.ServiceID != key.ServiceID || ev.EnvironmentID != key.EnvironmentID {
@@ -68,8 +79,8 @@ func TestIngestWithControlPlaneKeys(t *testing.T) {
 	}
 
 	// The config file's key still works, as a legacy key.
-	if status, res := postJSON(t, http.DefaultClient, r.baseURL, configKey, eventBody("legacy-svc", "staging")); status != http.StatusOK {
-		t.Fatalf("POST with a config key: %d %v", status, res)
+	if res, err := notifyGRPC(t, r, configKey, eventRequest("legacy-svc", "staging")); err != nil || res.GetAcceptedCount() != 1 {
+		t.Fatalf("Notify with a config key: %v %+v", err, res)
 	}
 	if ev := b.Events()[1]; ev.Source.Service != "legacy-svc" || ev.OrgID != "" {
 		t.Errorf("legacy event = %+v", ev)
@@ -80,8 +91,8 @@ func TestIngestWithControlPlaneKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the revoked key to be refused", func() bool {
-		status, _ := postJSON(t, http.DefaultClient, r.baseURL, apiKey, eventBody("x", "y"))
-		return status == http.StatusUnauthorized
+		_, err := notifyGRPC(t, r, apiKey, eventRequest("x", "y"))
+		return status.Code(err) == codes.Unauthenticated
 	})
 
 	// Shutting down writes the keys' last use before storage closes.

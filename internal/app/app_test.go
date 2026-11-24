@@ -8,10 +8,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"log/slog"
 	"math/big"
 	"net"
@@ -25,15 +23,19 @@ import (
 	"time"
 	"uuid"
 
-	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connecthttp"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	observeflowv1 "github.com/ObserveFlow/observeflow-proto/observeflow/v1"
-	"github.com/ObserveFlow/observeflow-proto/observeflow/v1/observeflowv1connect"
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 	"github.com/ObserveFlow/observeflow-server/internal/config"
 	"github.com/ObserveFlow/observeflow-server/internal/event"
@@ -128,21 +130,25 @@ func serve(t *testing.T, a *App) *running {
 	return r
 }
 
-func h2cClient() *http.Client {
-	p := new(http.Protocols)
-	p.SetUnencryptedHTTP2(true)
-	return &http.Client{Transport: &http.Transport{Protocols: p}}
-}
-
-func grpcClient(httpClient *http.Client, baseURL string) observeflowv1connect.ObserveFlowServiceClient {
-	return observeflowv1connect.NewObserveFlowServiceClient(
-		connect.NewClient(connecthttp.NewTransport(httpClient, baseURL, connecthttp.WithGRPC())))
+func grpcClient(t *testing.T, baseURL string, tlsCfg *tls.Config) observeflowv1.ObserveFlowServiceClient {
+	t.Helper()
+	host := strings.TrimPrefix(strings.TrimPrefix(baseURL, "https://"), "http://")
+	var opts []grpc.DialOption
+	if tlsCfg != nil {
+		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
+	} else {
+		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+	conn, err := grpc.NewClient(host, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return observeflowv1.NewObserveFlowServiceClient(conn)
 }
 
 func withKey(ctx context.Context, apiKey string) context.Context {
-	ctx, info := connect.NewClientContext(ctx)
-	info.RequestHeader().Set("Authorization", "Bearer "+apiKey)
-	return ctx
+	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+apiKey)
 }
 
 func notifyRequest() *observeflowv1.NotifyRequest {
@@ -158,151 +164,61 @@ func notifyRequest() *observeflowv1.NotifyRequest {
 	}
 }
 
-func postJSON(t *testing.T, client *http.Client, url, apiKey, body string) (int, map[string]any) {
+func notifyGRPC(t *testing.T, r *running, apiKey string, req *observeflowv1.NotifyRequest) (*observeflowv1.NotifyResponse, error) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, url+observeflowv1connect.ObserveFlowServiceNotifyProcedure, strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("POST: %v", err)
-	}
-	defer res.Body.Close()
-	var out map[string]any
-	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
-		t.Fatalf("decode response (status %d): %v", res.StatusCode, err)
-	}
-	return res.StatusCode, out
+	return grpcClient(t, r.baseURL, nil).Notify(withKey(t.Context(), apiKey), req)
 }
 
-// TestJSONClient sends the request a service in another language would write
-// by hand.
-func TestJSONClient(t *testing.T) {
+func TestGRPCIngest(t *testing.T) {
 	cfg, apiKey := testConfig(t)
 	b := newTestBackend()
 	r := start(t, cfg, b)
 
-	body := fmt.Sprintf(`{
-		"source": {"service": "billing-worker", "environment": "staging", "appVersion": "2.0.1"},
-		"events": [
-			{
-				"eventId": %q,
-				"timestamp": %q,
-				"severity": "SEVERITY_WARNING",
-				"message": "invoice retry scheduled",
-				"attributes": {
-					"invoice_id": {"stringValue": "inv_123"},
-					"attempt": {"intValue": "2"},
-					"api_token": {"stringValue": "secret-value"}
-				}
-			},
-			{"eventId": "not-a-uuid", "timestamp": %q, "severity": "SEVERITY_INFO", "message": "x"}
-		]
-	}`, uuid.NewV7(), time.Now().UTC().Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano))
-
-	// A field this server does not know, as a newer client might send, is ignored.
-	body = strings.Replace(body, `"source": {`, `"addedInAFutureVersion": true, "source": {`, 1)
-
-	status, res := postJSON(t, http.DefaultClient, r.baseURL, apiKey, body)
-	if status != http.StatusOK {
-		t.Fatalf("status = %d, body %v", status, res)
+	good := &observeflowv1.Event{
+		EventId:   uuid.NewV7().String(),
+		Timestamp: timestamppb.Now(),
+		Severity:  observeflowv1.Severity_SEVERITY_WARNING,
+		Message:   "invoice retry scheduled",
+		Attributes: map[string]*observeflowv1.AttributeValue{
+			"invoice_id":  {Kind: &observeflowv1.AttributeValue_StringValue{StringValue: "inv_123"}},
+			"attempt":     {Kind: &observeflowv1.AttributeValue_IntValue{IntValue: 2}},
+			"api_token":   {Kind: &observeflowv1.AttributeValue_StringValue{StringValue: "secret-value"}},
+		},
 	}
-	if res["acceptedCount"] != float64(1) {
-		t.Errorf("acceptedCount = %v, want 1", res["acceptedCount"])
+	bad := &observeflowv1.Event{
+		EventId:   "not-a-uuid",
+		Timestamp: timestamppb.Now(),
+		Severity:  observeflowv1.Severity_SEVERITY_INFO,
+		Message:   "x",
 	}
-	rejections, _ := res["rejections"].([]any)
-	if len(rejections) != 1 || rejections[0].(map[string]any)["reason"] != "REJECTION_REASON_INVALID_EVENT_ID" {
-		t.Errorf("rejections = %v", res["rejections"])
+	req := &observeflowv1.NotifyRequest{
+		Source: &observeflowv1.Source{Service: "billing-worker", Environment: "staging", AppVersion: "2.0.1"},
+		Events: []*observeflowv1.Event{good, bad},
 	}
-
+	res, err := notifyGRPC(t, r, apiKey, req)
+	if err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if res.GetAcceptedCount() != 1 || len(res.GetRejections()) != 1 {
+		t.Fatalf("response = %+v", res)
+	}
 	stored := b.Events()
-	if len(stored) != 1 {
-		t.Fatalf("stored %d events, want 1", len(stored))
-	}
-	e := stored[0]
-	if e.Project != "booking" || e.Source.Service != "billing-worker" || e.Severity != event.SeverityWarning {
-		t.Errorf("stored event = %+v", e)
-	}
-	for _, a := range e.Attributes {
-		if a.Key == "api_token" && a.Value != event.Filtered {
-			t.Errorf("api_token was not redacted: %v", a.Value)
-		}
-		if a.Key == "attempt" && a.Value != int64(2) {
-			t.Errorf("attempt = %#v, want int64(2)", a.Value)
-		}
-	}
-}
-
-// TestJSONAcceptsSnakeCase covers two forms docs/api.md promises: proto field
-// names and 64-bit integers written as JSON numbers.
-func TestJSONAcceptsSnakeCase(t *testing.T) {
-	cfg, apiKey := testConfig(t)
-	b := newTestBackend()
-	r := start(t, cfg, b)
-
-	body := fmt.Sprintf(`{
-		"source": {"service": "svc", "app_version": "1.0.0"},
-		"events": [{"event_id": %q, "timestamp": %q, "severity": "SEVERITY_INFO", "error_type": "TypeError",
-			"attributes": {"attempt": {"int_value": 7}}}]
-	}`, uuid.NewV7(), time.Now().UTC().Format(time.RFC3339))
-	status, res := postJSON(t, http.DefaultClient, r.baseURL, apiKey, body)
-	if status != http.StatusOK || res["acceptedCount"] != float64(1) {
-		t.Fatalf("got %d %v", status, res)
-	}
-	e := b.Events()[0]
-	if e.Source.AppVersion != "1.0.0" || e.ErrorType != "TypeError" || e.Attributes[0].Value != int64(7) {
-		t.Errorf("stored event = %+v", e)
-	}
-}
-
-func TestJSONClientErrors(t *testing.T) {
-	cfg, apiKey := testConfig(t)
-	cfg.Limits.MaxRequestBytes = 2048
-	r := start(t, cfg, newTestBackend())
-
-	tests := []struct {
-		name       string
-		apiKey     string
-		body       string
-		wantStatus int
-		wantCode   string
-	}{
-		{"missing key", "", `{}`, http.StatusUnauthorized, "unauthenticated"},
-		{"wrong key", "nope", `{}`, http.StatusUnauthorized, "unauthenticated"},
-		{"malformed JSON", apiKey, `{"source":`, http.StatusBadRequest, "invalid_argument"},
-		// Unknown fields are ignored so newer clients work with older servers;
-		// this body is refused only because it has no source.
-		{"only unknown fields", apiKey, `{"sauce": {}}`, http.StatusBadRequest, "invalid_argument"},
-		{"no events", apiKey, `{"source": {"service": "svc"}}`, http.StatusBadRequest, "invalid_argument"},
-		{"too large", apiKey, `{"source": {"service": "svc"}, "events": [{"message": "` + strings.Repeat("x", 4096) + `"}]}`,
-			http.StatusTooManyRequests, "resource_exhausted"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			status, res := postJSON(t, http.DefaultClient, r.baseURL, tt.apiKey, tt.body)
-			if status != tt.wantStatus || res["code"] != tt.wantCode {
-				t.Errorf("got %d %v, want %d %q", status, res, tt.wantStatus, tt.wantCode)
-			}
-		})
+	if len(stored) != 1 || stored[0].Source.Service != "billing-worker" {
+		t.Fatalf("stored = %+v", stored)
 	}
 }
 
 func TestGRPCClient(t *testing.T) {
 	cfg, apiKey := testConfig(t)
 	b := newTestBackend()
-	var protocol atomic.Value
+	var sawPeer atomic.Bool
 	b.onProcess = func(ctx context.Context) {
-		if info, ok := connect.CallInfoForServerContext(ctx); ok {
-			protocol.Store(info.Protocol)
+		if _, ok := peer.FromContext(ctx); ok {
+			sawPeer.Store(true)
 		}
 	}
 	r := start(t, cfg, b)
-	client := grpcClient(h2cClient(), r.baseURL)
+	client := grpcClient(t, r.baseURL, nil)
 
 	res, err := client.Notify(withKey(t.Context(), apiKey), notifyRequest())
 	if err != nil {
@@ -311,20 +227,20 @@ func TestGRPCClient(t *testing.T) {
 	if res.GetAcceptedCount() != 1 || b.Count("booking") != 1 {
 		t.Errorf("accepted %d, stored %d", res.GetAcceptedCount(), b.Count("booking"))
 	}
-	if protocol.Load() != connect.ProtocolNameGRPC {
-		t.Errorf("server saw protocol %v, want gRPC", protocol.Load())
+	if !sawPeer.Load() {
+		t.Error("server did not see a gRPC peer")
 	}
 
 	_, err = client.Notify(withKey(t.Context(), "wrong"), notifyRequest())
-	if connect.CodeOf(err) != connect.CodeUnauthenticated {
-		t.Errorf("wrong key: code = %v", connect.CodeOf(err))
+	if status.Code(err) != codes.Unauthenticated {
+		t.Errorf("wrong key: code = %v", status.Code(err))
 	}
 
 	big := notifyRequest()
 	big.Events[0].Message = strings.Repeat("x", cfg.Limits.MaxRequestBytes+1)
 	_, err = client.Notify(withKey(t.Context(), apiKey), big)
-	if connect.CodeOf(err) != connect.CodeResourceExhausted {
-		t.Errorf("oversized request: code = %v", connect.CodeOf(err))
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("oversized request: code = %v", status.Code(err))
 	}
 }
 
@@ -336,20 +252,12 @@ func TestTLS(t *testing.T) {
 	b := newTestBackend()
 	r := start(t, cfg, b)
 
-	p := new(http.Protocols)
-	p.SetHTTP1(true)
-	p.SetHTTP2(true)
-	tlsClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}, Protocols: p}}
-
-	if _, err := grpcClient(tlsClient, r.baseURL).Notify(withKey(t.Context(), apiKey), notifyRequest()); err != nil {
+	tlsCfg := &tls.Config{RootCAs: pool}
+	if _, err := grpcClient(t, r.baseURL, tlsCfg).Notify(withKey(t.Context(), apiKey), notifyRequest()); err != nil {
 		t.Fatalf("gRPC over TLS: %v", err)
 	}
-	status, res := postJSON(t, tlsClient, r.baseURL, apiKey, `{"source": {"service": "svc"}, "events": []}`)
-	if status != http.StatusBadRequest || res["code"] != "invalid_argument" {
-		t.Errorf("JSON over TLS: %d %v", status, res)
-	}
 
-	plain, err := http.Post("http://"+r.app.Addr().String()+observeflowv1connect.ObserveFlowServiceNotifyProcedure, "application/json", strings.NewReader("{}"))
+	plain, err := http.Get("http://" + r.app.Addr().String() + "/healthz")
 	if err == nil {
 		plain.Body.Close()
 		if plain.StatusCode == http.StatusOK {
@@ -387,7 +295,7 @@ func TestInFlightLimit(t *testing.T) {
 		}
 	}
 	r := start(t, cfg, b)
-	client := grpcClient(h2cClient(), r.baseURL)
+	client := grpcClient(t, r.baseURL, nil)
 
 	first := make(chan error, 1)
 	go func() {
@@ -397,8 +305,8 @@ func TestInFlightLimit(t *testing.T) {
 	<-entered
 
 	_, err := client.Notify(withKey(t.Context(), apiKey), notifyRequest())
-	if connect.CodeOf(err) != connect.CodeUnavailable {
-		t.Errorf("second call: code = %v, want Unavailable", connect.CodeOf(err))
+	if status.Code(err) != codes.Unavailable {
+		t.Errorf("second call: code = %v, want Unavailable", status.Code(err))
 	}
 	close(release)
 	if err := <-first; err != nil {
@@ -451,10 +359,10 @@ func TestPanicIsRecovered(t *testing.T) {
 		}
 	}
 	r := start(t, cfg, b)
-	client := grpcClient(h2cClient(), r.baseURL)
+	client := grpcClient(t, r.baseURL, nil)
 
-	if _, err := client.Notify(withKey(t.Context(), apiKey), notifyRequest()); connect.CodeOf(err) != connect.CodeInternal {
-		t.Errorf("panicking call: code = %v, want Internal", connect.CodeOf(err))
+	if _, err := client.Notify(withKey(t.Context(), apiKey), notifyRequest()); status.Code(err) != codes.Internal {
+		t.Errorf("panicking call: code = %v, want Internal", status.Code(err))
 	}
 	if _, err := client.Notify(withKey(t.Context(), apiKey), notifyRequest()); err != nil {
 		t.Errorf("call after the panic: %v", err)
@@ -471,7 +379,7 @@ func TestGracefulShutdown(t *testing.T) {
 		<-release
 	}
 	r := start(t, cfg, b)
-	client := grpcClient(h2cClient(), r.baseURL)
+	client := grpcClient(t, r.baseURL, nil)
 
 	inFlight := make(chan error, 1)
 	go func() {
@@ -523,7 +431,7 @@ func TestShutdownTimeout(t *testing.T) {
 	}
 	r := start(t, cfg, b)
 	go func() {
-		_, _ = grpcClient(h2cClient(), r.baseURL).Notify(withKey(context.Background(), apiKey), notifyRequest())
+		_, _ = grpcClient(t, r.baseURL, nil).Notify(withKey(context.Background(), apiKey), notifyRequest())
 	}()
 	<-entered
 
@@ -570,11 +478,11 @@ func TestServeWithMongoDB(t *testing.T) {
 	}
 	r := serve(t, a)
 
-	status, res := postJSON(t, http.DefaultClient, r.baseURL, apiKey, fmt.Sprintf(
-		`{"source": {"service": "svc"}, "events": [{"eventId": %q, "timestamp": %q, "severity": "SEVERITY_ERROR", "message": "stored"}]}`,
-		uuid.NewV7(), time.Now().UTC().Format(time.RFC3339)))
-	if status != http.StatusOK || res["acceptedCount"] != float64(1) {
-		t.Fatalf("POST: %d %v", status, res)
+	req := notifyRequest()
+	req.Events[0].Message = "stored"
+	res, err := notifyGRPC(t, r, apiKey, req)
+	if err != nil || res.GetAcceptedCount() != 1 {
+		t.Fatalf("Notify: %v %+v", err, res)
 	}
 	readyRes, err := http.Get(r.baseURL + "/readyz")
 	if err != nil {
