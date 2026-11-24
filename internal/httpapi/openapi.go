@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// OpenAPI returns the API's OpenAPI 3.1 document, generated from the route
-// table and the view and request types, so it cannot drift from the code.
+// OpenAPI returns the API's OpenAPI 3.1 document, generated from the routes
+// registered by mount and the view and request types, so it cannot drift from the code.
 // docs/openapi.json is a checked-in copy (see TestOpenAPIDocumentIsCurrent),
 // from which the dashboard generates its TypeScript types.
 func (s *Server) OpenAPI() map[string]any {

@@ -99,30 +99,86 @@ func New(o Options) (*Server, error) {
 		}
 		s.trusted = append(s.trusted, n)
 	}
-	s.routes = s.table()
+	s.mount(nil) // collect the route table for OpenAPI before any engine exists
 	return s, nil
 }
 
-// Register attaches every route to the Gin engine.
+// Register attaches every route to the Gin engine using nested groups.
 func (s *Server) Register(engine *gin.Engine) {
 	engine.Use(s.prefixMiddleware)
-	g := engine.Group(Prefix)
-	for _, rt := range s.routes {
-		path := ginPath(rt.path)
-		h := s.ginWrap(rt)
-		switch rt.method {
-		case http.MethodGet:
-			g.GET(path, h)
-		case http.MethodPost:
-			g.POST(path, h)
-		case http.MethodPut:
-			g.PUT(path, h)
-		case http.MethodPatch:
-			g.PATCH(path, h)
-		case http.MethodDelete:
-			g.DELETE(path, h)
-		}
+	s.mount(engine.Group(Prefix))
+}
+
+// routeGroup mounts handlers on a Gin group and records them for OpenAPI.
+// Paths use OpenAPI braces ({org}); they are converted to Gin :params on bind.
+type routeGroup struct {
+	s    *Server
+	g    *gin.RouterGroup // nil when only collecting the route table
+	path string           // full path relative to Prefix, e.g. "/orgs/{org}"
+}
+
+func (s *Server) rootGroup(g *gin.RouterGroup) *routeGroup {
+	s.routes = make([]route, 0, len(s.routes))
+	return &routeGroup{s: s, g: g}
+}
+
+func (rg *routeGroup) Group(rel string) *routeGroup {
+	var ng *gin.RouterGroup
+	if rg.g != nil {
+		ng = rg.g.Group(ginPath(rel))
 	}
+	return &routeGroup{s: rg.s, g: ng, path: joinRoutePath(rg.path, rel)}
+}
+
+func (rg *routeGroup) GET(rel string, meta route, h func(*call) (any, error)) {
+	rg.bind(http.MethodGet, rel, meta, h)
+}
+func (rg *routeGroup) POST(rel string, meta route, h func(*call) (any, error)) {
+	rg.bind(http.MethodPost, rel, meta, h)
+}
+func (rg *routeGroup) PUT(rel string, meta route, h func(*call) (any, error)) {
+	rg.bind(http.MethodPut, rel, meta, h)
+}
+func (rg *routeGroup) PATCH(rel string, meta route, h func(*call) (any, error)) {
+	rg.bind(http.MethodPatch, rel, meta, h)
+}
+func (rg *routeGroup) DELETE(rel string, meta route, h func(*call) (any, error)) {
+	rg.bind(http.MethodDelete, rel, meta, h)
+}
+
+func (rg *routeGroup) bind(method, rel string, meta route, h func(*call) (any, error)) {
+	rt := meta
+	rt.method = method
+	rt.path = joinRoutePath(rg.path, rel)
+	rt.handle = h
+	rg.s.routes = append(rg.s.routes, rt)
+	if rg.g == nil {
+		return
+	}
+	handler := rg.s.ginWrap(rt)
+	path := ginPath(rel)
+	switch method {
+	case http.MethodGet:
+		rg.g.GET(path, handler)
+	case http.MethodPost:
+		rg.g.POST(path, handler)
+	case http.MethodPut:
+		rg.g.PUT(path, handler)
+	case http.MethodPatch:
+		rg.g.PATCH(path, handler)
+	case http.MethodDelete:
+		rg.g.DELETE(path, handler)
+	}
+}
+
+func joinRoutePath(base, rel string) string {
+	switch {
+	case rel == "" || rel == "/":
+		return base
+	case !strings.HasPrefix(rel, "/"):
+		rel = "/" + rel
+	}
+	return base + rel
 }
 
 // HandleNotFound writes the management API's JSON 404 envelope.
@@ -161,13 +217,6 @@ func ginPath(path string) string {
 	}
 	return b.String()
 }
-
-type authLevel int
-
-const (
-	public authLevel = iota
-	session
-)
 
 // route is one endpoint. Role documents the least role needed (enforced by
 // internal/manage); it feeds the OpenAPI document.
