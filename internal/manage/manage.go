@@ -13,15 +13,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/ObserveFlow/observeflow-server/internal/config"
+	"github.com/ObserveFlow/observeflow-server/internal/event"
 	"github.com/ObserveFlow/observeflow-server/internal/mail"
 	"github.com/ObserveFlow/observeflow-server/internal/password"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
+	"github.com/ObserveFlow/observeflow-server/internal/telemetry"
 )
 
 // Kind classifies an Error; httpapi maps kinds to status codes.
@@ -92,13 +95,38 @@ func fromStore(err error, what string, fieldNames map[string]string) error {
 	return err
 }
 
+// SignalReader reads spans and metric points.
+type SignalReader interface {
+	telemetry.SpanReader
+	telemetry.MetricReader
+}
+
+// EventWriter stores events; it is the ingest pipeline's storage.
+type EventWriter interface {
+	Process(ctx context.Context, events []event.Event) error
+}
+
 // Options configure a Service.
 type Options struct {
-	Store   control.Store
-	Mailer  mail.Mailer
-	Logger  *slog.Logger
-	Auth    config.Auth
-	Version string
+	Store control.Store
+	// Telemetry answers queries over stored events; nil means none are kept.
+	Telemetry telemetry.Reader
+	// Signals answers queries over spans and metric points; nil means none
+	// are kept.
+	Signals SignalReader
+	// Events stores test events; nil disables them.
+	Events EventWriter
+	// RecordedAlerts makes alert history and rule states come from the
+	// incidents the alert evaluator records. Without it, history is
+	// computed from telemetry when asked for, and rules always show "ok".
+	RecordedAlerts bool
+	// HTTPClient delivers webhook, Slack and PagerDuty notifications; it
+	// defaults to a client with a short timeout.
+	HTTPClient *http.Client
+	Mailer     mail.Mailer
+	Logger     *slog.Logger
+	Auth       config.Auth
+	Version    string
 	// PublicURL, when set, replaces Request.BaseURL in emailed links.
 	PublicURL string
 	// HashConcurrency bounds simultaneous Argon2id computations (64 MiB
@@ -110,14 +138,19 @@ type Options struct {
 
 // Service implements the management operations.
 type Service struct {
-	store     control.Store
-	mailer    mail.Mailer
-	logger    *slog.Logger
-	auth      config.Auth
-	version   string
-	publicURL string
-	hashSem   chan struct{}
-	now       func() time.Time
+	store      control.Store
+	telemetry  telemetry.Reader
+	signals    SignalReader
+	events     EventWriter
+	recorded   bool
+	httpClient *http.Client
+	mailer     mail.Mailer
+	logger     *slog.Logger
+	auth       config.Auth
+	version    string
+	publicURL  string
+	hashSem    chan struct{}
+	now        func() time.Time
 	// dummyHash is verified when an email is unknown, so sign-in takes as
 	// long for missing accounts as for wrong passwords.
 	dummyHash string
@@ -136,8 +169,18 @@ func New(o Options) *Service {
 	if o.Mailer == nil {
 		o.Mailer = &mail.LogMailer{Logger: o.Logger}
 	}
+	if o.Telemetry == nil {
+		o.Telemetry = telemetry.Empty{}
+	}
+	if o.Signals == nil {
+		o.Signals = telemetry.EmptySignals{}
+	}
+	if o.HTTPClient == nil {
+		o.HTTPClient = &http.Client{Timeout: deliveryTimeout}
+	}
 	dummy, _ := password.Hash("not a real password, only spends time")
 	return &Service{
+		telemetry: o.Telemetry, signals: o.Signals, events: o.Events, recorded: o.RecordedAlerts, httpClient: o.HTTPClient,
 		store: o.Store, mailer: o.Mailer, logger: o.Logger, auth: o.Auth, version: o.Version,
 		publicURL: strings.TrimRight(o.PublicURL, "/"),
 		hashSem:   make(chan struct{}, o.HashConcurrency), now: func() time.Time { return o.Now().UTC() }, dummyHash: dummy,

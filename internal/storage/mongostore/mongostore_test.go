@@ -10,9 +10,11 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/ObserveFlow/observeflow-server/internal/event"
 	"github.com/ObserveFlow/observeflow-server/internal/processor/processortest"
+	"github.com/ObserveFlow/observeflow-server/internal/telemetry/telemetrytest"
 )
 
 var testRetention = map[event.Severity]time.Duration{
@@ -60,6 +62,10 @@ func TestContract(t *testing.T) {
 		}
 		return int(n)
 	})
+}
+
+func TestReaderContract(t *testing.T) {
+	telemetrytest.Run(t, openTestStore(t))
 }
 
 func TestOpenCreatesIndexes(t *testing.T) {
@@ -243,5 +249,41 @@ func TestOnlyDuplicates(t *testing.T) {
 		if got := onlyDuplicates(tt.err); got != tt.want {
 			t.Errorf("%s: onlyDuplicates = %v, want %v", tt.name, got, tt.want)
 		}
+	}
+}
+
+func TestBackfillGroupsOldErrors(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	old := func(sev, errType string) document {
+		return document{EventID: uuid.NewV7().String(), Project: "booking", OrgID: "o", ProjectID: "p", Service: "api", Environment: "production",
+			Timestamp: now, ReceivedAt: now, ExpireAt: now.Add(time.Hour), Severity: sev, Message: "boom", ErrorType: errType,
+			Stack: []frameDoc{{Function: "main.run", File: "main.go", Line: 3, InProject: true}}}
+	}
+	docs := []any{old("error", "PanicError"), old("warning", "Timeout"), old("info", "")}
+	if _, err := s.collection.InsertMany(t.Context(), docs); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.backfill(t.Context()); err != nil {
+		t.Fatalf("backfill: %v", err)
+	}
+	var stored []document
+	cur, err := s.collection.Find(t.Context(), bson.D{}, options.Find().SetSort(bson.D{{Key: "event_id", Value: 1}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cur.All(t.Context(), &stored); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range stored {
+		e := d.event()
+		event.Group(&e)
+		if d.Fingerprint != e.Fingerprint || d.Culprit != e.Culprit {
+			t.Errorf("%s event: stored fingerprint %q culprit %q, want %q %q", d.Severity, d.Fingerprint, d.Culprit, e.Fingerprint, e.Culprit)
+		}
+	}
+	// Running again finds nothing left to do.
+	if err := s.backfill(t.Context()); err != nil {
+		t.Fatalf("second backfill: %v", err)
 	}
 }

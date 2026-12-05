@@ -47,6 +47,8 @@ const (
 	collDestinations = "destinations"
 	collIssueStates  = "issue_states"
 	collAudit        = "audit_log"
+	collIncidents    = "alert_incidents"
+	collLeases       = "leases"
 )
 
 const installationID = "installation"
@@ -55,7 +57,7 @@ const installationID = "installation"
 // so other stores sharing the database can avoid them.
 func Collections() []string {
 	return []string{collInstallation, collUsers, collSessions, collTokens, collOrgs, collMembers, collInvitations, collProjects,
-		collServices, collEnvironments, collAPIKeys, collAlertRules, collDestinations, collIssueStates, collAudit}
+		collServices, collEnvironments, collAPIKeys, collAlertRules, collDestinations, collIssueStates, collAudit, collIncidents, collLeases}
 }
 
 // DefaultAuditRetention is how long audit entries are kept when Options leaves it unset.
@@ -389,7 +391,13 @@ var indexes = map[string][]index{
 		{name: "api_keys_org_service", keys: asc("org_id", "service_id")},
 		{name: "api_keys_environment", keys: asc("environment_id")},
 	},
-	collAlertRules:   {{name: "alert_rules_org_project", keys: asc("org_id", "project_id")}, {name: "alert_rules_service", keys: asc("service_id")}},
+	collAlertRules: {{name: "alert_rules_org_project", keys: asc("org_id", "project_id")}, {name: "alert_rules_service", keys: asc("service_id")}, {name: "alert_rules_enabled", keys: asc("enabled")}},
+	collIncidents: {
+		{name: "alert_incidents_org_project_triggered", keys: bson.D{{Key: "org_id", Value: 1}, {Key: "project_id", Value: 1}, {Key: "triggered_at", Value: -1}}},
+		// One open incident per rule.
+		{name: "alert_incidents_open_rule", keys: asc("rule_id"), unique: true, partial: bson.D{{Key: "open", Value: true}}},
+		{name: "alert_incidents_active", keys: asc("active"), partial: bson.D{{Key: "active", Value: true}}},
+	},
 	collDestinations: {{name: "destinations_org", keys: asc("org_id")}},
 	collIssueStates:  {{name: "issue_states_project_fp", keys: asc("project_id", "fingerprint"), unique: true}, {name: "issue_states_org", keys: asc("org_id")}},
 	collAudit: {
@@ -421,7 +429,7 @@ func (s *Store) ensureIndexes(ctx context.Context) error {
 		}
 	}
 	// Collections without indexes of their own.
-	for _, coll := range []string{collInstallation} {
+	for _, coll := range []string{collInstallation, collLeases} {
 		if err := s.db.CreateCollection(ctx, coll); err != nil && !isNamespaceExists(err) {
 			return fmt.Errorf("mongodb: create %s: %w", coll, err)
 		}
@@ -447,6 +455,9 @@ type migration struct {
 var migrations = []migration{
 	{version: 1, name: "initial schema", up: func(context.Context, *mongo.Database) error { return nil }},
 	{version: 2, name: "copy project slugs onto api keys", up: backfillKeyProjectSlugs},
+	// The collections and indexes come from ensureIndexes; the version marks
+	// that a -no-migrate server is older than them.
+	{version: 3, name: "alert incidents and leases", up: func(context.Context, *mongo.Database) error { return nil }},
 }
 
 // backfillKeyProjectSlugs sets project_slug on keys created before it existed.

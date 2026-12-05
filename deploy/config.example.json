@@ -44,6 +44,8 @@
         "uri": "mongodb://observeflow:CHANGE-ME@127.0.0.1:27017/?replicaSet=rs0&authSource=observeflow",
         "database": "observeflow",
         "collection": "events",
+        "spans_collection": "spans",
+        "metrics_collection": "metrics",
         "write_concern": "majority",
         "connect_timeout": "10s",
         "max_pool_size": 100
@@ -51,7 +53,9 @@
       "retention_days": {
         "error": 90,
         "warning": 90,
-        "info": 14
+        "info": 14,
+        "spans": 7,
+        "metrics": 30
       }
     },
     "control": {
@@ -84,6 +88,10 @@
       "from": "ObserveFlow <observeflow@example.com>",
       "insecure_tls": false
     }
+  },
+  "alerts": {
+    "evaluate": true,
+    "interval": "1m"
   },
   "log": {
     "level": "info"

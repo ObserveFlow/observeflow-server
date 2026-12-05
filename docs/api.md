@@ -127,9 +127,16 @@ When the whole request fails, the response has a non-200 status and a JSON body 
 |---|---|---|---|
 | 400 | `invalid_argument` | Malformed JSON; invalid `source.service` or `source.environment` (or a missing `source.service` with a legacy key); no events; more than 100 events | No; fix the request |
 | 401 | `unauthenticated` | Missing, malformed or unknown API key | No; fix the key |
+| 403 | `permission_denied` | A public (browser) key used from an origin it does not allow | No; add the origin to the key |
+| 405 | `unimplemented` | A method other than `POST` | No |
+| 415 | `invalid_argument` | A content type other than `application/json` or `application/proto` | No; set `Content-Type` |
 | 429 | `resource_exhausted` | The project's rate limit was exceeded, or the request is larger than 1 MiB | Rate limit: later, with backoff. Too large: no; split it |
 | 503 | `unavailable` | The service is at its concurrent-request limit, or the database is unavailable | Later, with backoff |
 | 500 | `internal` | Unexpected server error | Later, with backoff |
+
+Unknown JSON fields are ignored, so clients built against a newer contract keep working. Bodies may be gzip-compressed (`Content-Encoding: gzip`).
+
+**From browsers.** The endpoint answers CORS preflight requests from any origin. The request itself is accepted only with a public key whose allowed origins include the page's origin.
 
 Resending is safe. An event sent again with the same `eventId` is stored once, so a client that times out without an answer can resend the same events.
 

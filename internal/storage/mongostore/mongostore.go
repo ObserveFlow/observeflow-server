@@ -6,9 +6,11 @@
 package mongostore
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -34,6 +36,16 @@ type Options struct {
 	MaxPoolSize    uint64
 	// Retention is how long events of each severity are kept.
 	Retention map[event.Severity]time.Duration
+	// Logger reports background work; it defaults to discarding.
+	Logger *slog.Logger
+	// SpanCollection and MetricCollection hold spans and metric points,
+	// in the same database; they default to "spans" and "metrics".
+	SpanCollection   string
+	MetricCollection string
+	// SpanRetention and MetricRetention are how long spans and metric
+	// points are kept; they default to 7 and 30 days.
+	SpanRetention   time.Duration
+	MetricRetention time.Duration
 }
 
 type Store struct {
@@ -41,6 +53,15 @@ type Store struct {
 	ownsClient bool
 	collection *mongo.Collection
 	retention  map[event.Severity]time.Duration
+	logger     *slog.Logger
+
+	spans, metrics                 *mongo.Collection
+	spanRetention, metricRetention time.Duration
+
+	// stopBackfill ends the background grouping of old events, which then
+	// closes backfillDone.
+	stopBackfill context.CancelFunc
+	backfillDone chan struct{}
 }
 
 // Open connects to MongoDB, checks that it is reachable and creates the
@@ -78,10 +99,27 @@ func OpenWithClient(ctx context.Context, client *mongo.Client, opts Options) (*S
 			return nil, fmt.Errorf("no retention set for %s events", sev)
 		}
 	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.DiscardHandler)
+	}
+	opts.SpanCollection = cmp.Or(opts.SpanCollection, "spans")
+	opts.MetricCollection = cmp.Or(opts.MetricCollection, "metrics")
+	opts.SpanRetention = cmp.Or(opts.SpanRetention, 7*24*time.Hour)
+	opts.MetricRetention = cmp.Or(opts.MetricRetention, 30*24*time.Hour)
+	if names := []string{opts.Collection, opts.SpanCollection, opts.MetricCollection}; names[0] == names[1] || names[0] == names[2] || names[1] == names[2] {
+		return nil, fmt.Errorf("the event, span and metric collections must have different names, got %q", names)
+	}
+	db := client.Database(opts.Database)
+	collOpts := options.Collection().SetWriteConcern(wc)
 	s := &Store{
-		client:     client,
-		collection: client.Database(opts.Database).Collection(opts.Collection, options.Collection().SetWriteConcern(wc)),
-		retention:  opts.Retention,
+		client:          client,
+		collection:      db.Collection(opts.Collection, collOpts),
+		retention:       opts.Retention,
+		logger:          opts.Logger,
+		spans:           db.Collection(opts.SpanCollection, collOpts),
+		metrics:         db.Collection(opts.MetricCollection, collOpts),
+		spanRetention:   opts.SpanRetention,
+		metricRetention: opts.MetricRetention,
 	}
 	if opts.ConnectTimeout > 0 {
 		var cancel context.CancelFunc
@@ -94,6 +132,14 @@ func OpenWithClient(ctx context.Context, client *mongo.Client, opts Options) (*S
 	if err := s.ensureIndexes(ctx); err != nil {
 		return nil, err
 	}
+	bctx, stop := context.WithCancel(context.Background())
+	s.stopBackfill, s.backfillDone = stop, make(chan struct{})
+	go func() {
+		defer close(s.backfillDone)
+		if err := s.backfill(bctx); err != nil && bctx.Err() == nil {
+			s.logger.Warn("grouping stored errors into issues failed; it is retried at the next start", "error", err)
+		}
+	}()
 	return s, nil
 }
 
@@ -133,6 +179,34 @@ var indexes = []mongo.IndexModel{
 		Options: options.Index().SetName("org_project_service_severity_timestamp"),
 	},
 	{
+		// Newest-first pages over a whole project (logs, the overview).
+		Keys:    bson.D{{Key: "org_id", Value: 1}, {Key: "project_id", Value: 1}, {Key: "timestamp", Value: -1}},
+		Options: options.Index().SetName("org_project_timestamp"),
+	},
+	{
+		Keys:    bson.D{{Key: "org_id", Value: 1}, {Key: "project_id", Value: 1}, {Key: "event_id", Value: 1}},
+		Options: options.Index().SetName("org_project_event_id"),
+	},
+	{
+		// One issue's events, and the lifetime figures of issues.
+		Keys: bson.D{
+			{Key: "org_id", Value: 1}, {Key: "project_id", Value: 1}, {Key: "fingerprint", Value: 1}, {Key: "timestamp", Value: -1},
+		},
+		Options: options.Index().SetName("org_project_fingerprint_timestamp").
+			SetPartialFilterExpression(bson.D{{Key: "fingerprint", Value: bson.D{{Key: "$exists", Value: true}}}}),
+	},
+	{
+		// Logs and errors of one trace.
+		Keys: bson.D{{Key: "org_id", Value: 1}, {Key: "project_id", Value: 1}, {Key: "trace_id", Value: 1}},
+		Options: options.Index().SetName("org_project_trace_id").
+			SetPartialFilterExpression(bson.D{{Key: "trace_id", Value: bson.D{{Key: "$exists", Value: true}}}}),
+	},
+	{
+		// When each service last reported, across projects.
+		Keys:    bson.D{{Key: "org_id", Value: 1}, {Key: "service_id", Value: 1}, {Key: "timestamp", Value: -1}},
+		Options: options.Index().SetName("org_service_timestamp"),
+	},
+	{
 		Keys:    bson.D{{Key: "attributes.k", Value: 1}, {Key: "attributes.v", Value: 1}},
 		Options: options.Index().SetName("attributes_k_v"),
 	},
@@ -145,6 +219,12 @@ var indexes = []mongo.IndexModel{
 func (s *Store) ensureIndexes(ctx context.Context) error {
 	if _, err := s.collection.Indexes().CreateMany(ctx, indexes); err != nil {
 		return fmt.Errorf("create mongodb indexes: %w", err)
+	}
+	if _, err := s.spans.Indexes().CreateMany(ctx, spanIndexes); err != nil {
+		return fmt.Errorf("create mongodb span indexes: %w", err)
+	}
+	if _, err := s.metrics.Indexes().CreateMany(ctx, metricIndexes); err != nil {
+		return fmt.Errorf("create mongodb metric indexes: %w", err)
 	}
 	return nil
 }
@@ -184,6 +264,10 @@ func (s *Store) Ready(ctx context.Context) error {
 }
 
 func (s *Store) Close(ctx context.Context) error {
+	if s.stopBackfill != nil {
+		s.stopBackfill()
+		<-s.backfillDone
+	}
 	if !s.ownsClient {
 		return nil
 	}
@@ -215,6 +299,10 @@ type document struct {
 	Stack          []frameDoc     `bson:"stack,omitempty"`
 	Causes         []causeDoc     `bson:"causes,omitempty"`
 	Attributes     []attributeDoc `bson:"attributes,omitempty"`
+	TraceID        string         `bson:"trace_id,omitempty"`
+	SpanID         string         `bson:"span_id,omitempty"`
+	Fingerprint    string         `bson:"fingerprint,omitempty"`
+	Culprit        string         `bson:"culprit,omitempty"`
 }
 
 type frameDoc struct {
@@ -259,6 +347,10 @@ func (s *Store) toDocument(e event.Event) document {
 		Message:        e.Message,
 		ErrorType:      e.ErrorType,
 		Stack:          toFrames(e.Stack),
+		TraceID:        e.TraceID,
+		SpanID:         e.SpanID,
+		Fingerprint:    e.Fingerprint,
+		Culprit:        e.Culprit,
 	}
 	if len(e.Causes) > 0 {
 		d.Causes = make([]causeDoc, len(e.Causes))
@@ -282,6 +374,64 @@ func toFrames(frames []event.Frame) []frameDoc {
 	out := make([]frameDoc, len(frames))
 	for i, f := range frames {
 		out[i] = frameDoc{Function: f.Function, File: f.File, Line: f.Line, InProject: f.InProject}
+	}
+	return out
+}
+
+// event turns a stored document back into an event.
+func (d document) event() event.Event {
+	e := event.Event{
+		EventID:       d.EventID,
+		Project:       d.Project,
+		OrgID:         d.OrgID,
+		ProjectID:     d.ProjectID,
+		ServiceID:     d.ServiceID,
+		EnvironmentID: d.EnvironmentID,
+		Source: event.Source{
+			Service: d.Service, Environment: d.Environment, AppVersion: d.AppVersion, Hostname: d.Hostname,
+			OS: d.OS, RuntimeVersion: d.RuntimeVersion, SDKName: d.SDKName, SDKVersion: d.SDKVersion,
+		},
+		Timestamp:   d.Timestamp.UTC(),
+		ReceivedAt:  d.ReceivedAt.UTC(),
+		Severity:    parseSeverity(d.Severity),
+		Unhandled:   d.Unhandled,
+		Message:     d.Message,
+		ErrorType:   d.ErrorType,
+		Stack:       fromFrames(d.Stack),
+		TraceID:     d.TraceID,
+		SpanID:      d.SpanID,
+		Fingerprint: d.Fingerprint,
+		Culprit:     d.Culprit,
+	}
+	for _, c := range d.Causes {
+		e.Causes = append(e.Causes, event.Cause{ErrorType: c.ErrorType, Message: c.Message, Stack: fromFrames(c.Stack)})
+	}
+	for _, a := range d.Attributes {
+		v := a.V
+		if i, ok := v.(int32); ok { // BSON keeps small integers as int32
+			v = int64(i)
+		}
+		e.Attributes = append(e.Attributes, event.Attribute{Key: a.K, Value: v})
+	}
+	return e
+}
+
+func parseSeverity(s string) event.Severity {
+	for _, sev := range []event.Severity{event.SeverityInfo, event.SeverityWarning, event.SeverityError} {
+		if sev.String() == s {
+			return sev
+		}
+	}
+	return 0
+}
+
+func fromFrames(frames []frameDoc) []event.Frame {
+	if len(frames) == 0 {
+		return nil
+	}
+	out := make([]event.Frame, len(frames))
+	for i, f := range frames {
+		out[i] = event.Frame{Function: f.Function, File: f.File, Line: f.Line, InProject: f.InProject}
 	}
 	return out
 }

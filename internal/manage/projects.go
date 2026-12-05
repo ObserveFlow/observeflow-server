@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
@@ -145,6 +146,8 @@ func (s *Service) DeleteProject(ctx context.Context, a Actor, orgID, projectID c
 type ServiceInfo struct {
 	control.Service
 	Environments []control.Environment
+	// LastSeen is when the service last sent an event; zero if never.
+	LastSeen time.Time
 }
 
 // Languages are the integrations the UI knows; each maps to its SDK.
@@ -171,7 +174,12 @@ func integration(language, framework string) (control.Integration, error) {
 
 func (s *Service) serviceInfo(ctx context.Context, svc control.Service) (ServiceInfo, error) {
 	envs, err := s.store.Environments().ListByService(ctx, svc.OrgID, svc.ID)
-	return ServiceInfo{Service: svc, Environments: envs}, err
+	if err != nil {
+		return ServiceInfo{}, err
+	}
+	info := []ServiceInfo{{Service: svc, Environments: envs}}
+	err = s.lastSeen(ctx, svc.OrgID, info)
+	return info[0], err
 }
 
 func (s *Service) ListServices(ctx context.Context, a Actor, orgID, projectID control.ID) ([]ServiceInfo, error) {

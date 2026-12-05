@@ -55,23 +55,33 @@ func UnaryInterceptor(keys *KeyCache) grpc.UnaryServerInterceptor {
 		if !ok {
 			return nil, status.Error(codes.Unauthenticated, "missing credentials")
 		}
-		token, ok := bearerToken(firstMetadata(md, "authorization"))
-		if !ok {
-			return nil, status.Error(codes.Unauthenticated, `missing "Authorization: Bearer <api key>" metadata`)
-		}
-		scope, err := keys.Lookup(ctx, token)
-		switch {
-		case errors.Is(err, ErrUnknownKey):
-			return nil, status.Error(codes.Unauthenticated, "invalid API key")
-		case err != nil:
-			return nil, status.Error(codes.Unavailable, "API keys cannot be checked right now")
-		}
-		origin := firstMetadata(md, "origin")
-		if scope.Kind == control.KeyPublic && !slices.Contains(scope.AllowedOrigins, origin) {
-			return nil, status.Error(codes.PermissionDenied, "this public API key is not allowed from this origin")
+		scope, err := Check(ctx, keys, firstMetadata(md, "authorization"), firstMetadata(md, "origin"))
+		if err != nil {
+			return nil, err
 		}
 		return next(NewContext(ctx, scope), req)
 	}
+}
+
+// Check resolves an "Authorization: Bearer <key>" header value and checks a
+// public key's origin. Errors are gRPC statuses: Unauthenticated,
+// PermissionDenied, or Unavailable when keys cannot be looked up.
+func Check(ctx context.Context, keys *KeyCache, authorization, origin string) (control.KeyScope, error) {
+	token, ok := bearerToken(authorization)
+	if !ok {
+		return control.KeyScope{}, status.Error(codes.Unauthenticated, `missing "Authorization: Bearer <api key>" header`)
+	}
+	scope, err := keys.Lookup(ctx, token)
+	switch {
+	case errors.Is(err, ErrUnknownKey):
+		return control.KeyScope{}, status.Error(codes.Unauthenticated, "invalid API key")
+	case err != nil:
+		return control.KeyScope{}, status.Error(codes.Unavailable, "API keys cannot be checked right now")
+	}
+	if scope.Kind == control.KeyPublic && !slices.Contains(scope.AllowedOrigins, origin) {
+		return control.KeyScope{}, status.Error(codes.PermissionDenied, "this public API key is not allowed from this origin")
+	}
+	return scope, nil
 }
 
 func firstMetadata(md metadata.MD, key string) string {

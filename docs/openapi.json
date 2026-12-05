@@ -85,6 +85,51 @@
         ],
         "type": "object"
       },
+      "AlertEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "resolved_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule_id": {
+            "type": "string"
+          },
+          "rule_name": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "triggered_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "rule_id",
+          "rule_name",
+          "severity",
+          "state",
+          "value",
+          "triggered_at",
+          "resolved_at"
+        ],
+        "type": "object"
+      },
       "AlertRule": {
         "additionalProperties": false,
         "properties": {
@@ -291,6 +336,29 @@
         ],
         "type": "object"
       },
+      "CustomMetric": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "type": "array"
+          },
+          "unit": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "unit",
+          "series"
+        ],
+        "type": "object"
+      },
       "Destination": {
         "additionalProperties": false,
         "properties": {
@@ -393,6 +461,29 @@
         ],
         "type": "object"
       },
+      "ErrorCause": {
+        "additionalProperties": false,
+        "properties": {
+          "error_type": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "stack": {
+            "items": {
+              "$ref": "#/components/schemas/StackFrame"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "error_type",
+          "message",
+          "stack"
+        ],
+        "type": "object"
+      },
       "ErrorDetail": {
         "additionalProperties": false,
         "properties": {
@@ -412,6 +503,100 @@
         "required": [
           "code",
           "message"
+        ],
+        "type": "object"
+      },
+      "ErrorEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "app_version": {
+            "type": "string"
+          },
+          "attributes": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "causes": {
+            "items": {
+              "$ref": "#/components/schemas/ErrorCause"
+            },
+            "type": "array"
+          },
+          "environment": {
+            "type": "string"
+          },
+          "error_type": {
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "issue_id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "sdk_name": {
+            "type": "string"
+          },
+          "sdk_version": {
+            "type": "string"
+          },
+          "service": {
+            "type": "string"
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "span_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stack": {
+            "items": {
+              "$ref": "#/components/schemas/StackFrame"
+            },
+            "type": "array"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "trace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unhandled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "issue_id",
+          "timestamp",
+          "service_id",
+          "service",
+          "environment",
+          "error_type",
+          "message",
+          "unhandled",
+          "stack",
+          "causes",
+          "attributes",
+          "trace_id",
+          "span_id",
+          "app_version",
+          "hostname",
+          "sdk_name",
+          "sdk_version"
         ],
         "type": "object"
       },
@@ -522,6 +707,92 @@
         },
         "required": [
           "email"
+        ],
+        "type": "object"
+      },
+      "Issue": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "count": {
+            "type": "integer"
+          },
+          "culprit": {
+            "type": "string"
+          },
+          "environments": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "error_type": {
+            "type": "string"
+          },
+          "first_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "services": {
+            "items": {
+              "$ref": "#/components/schemas/ServiceRef"
+            },
+            "type": "array"
+          },
+          "status": {
+            "type": "string"
+          },
+          "total_count": {
+            "type": "integer"
+          },
+          "trend": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "unhandled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "error_type",
+          "message",
+          "culprit",
+          "status",
+          "assignee",
+          "unhandled",
+          "first_seen",
+          "last_seen",
+          "count",
+          "total_count",
+          "services",
+          "environments",
+          "trend"
         ],
         "type": "object"
       },
@@ -767,6 +1038,81 @@
         ],
         "type": "object"
       },
+      "LogEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "attributes": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "environment": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "service": {
+            "type": "string"
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string"
+          },
+          "span_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "trace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "timestamp",
+          "severity",
+          "message",
+          "service_id",
+          "service",
+          "environment",
+          "trace_id",
+          "span_id",
+          "attributes"
+        ],
+        "type": "object"
+      },
+      "LogHistogram": {
+        "additionalProperties": false,
+        "properties": {
+          "bucket_ms": {
+            "type": "integer"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "bucket_ms",
+          "series"
+        ],
+        "type": "object"
+      },
       "LoginRequest": {
         "additionalProperties": false,
         "properties": {
@@ -825,6 +1171,60 @@
         "required": [
           "organization",
           "role"
+        ],
+        "type": "object"
+      },
+      "MetricsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "bucket_ms": {
+            "type": "integer"
+          },
+          "cpu": {
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "type": "array"
+          },
+          "custom": {
+            "items": {
+              "$ref": "#/components/schemas/CustomMetric"
+            },
+            "type": "array"
+          },
+          "error_rate": {
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "type": "array"
+          },
+          "latency": {
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "type": "array"
+          },
+          "memory": {
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "type": "array"
+          },
+          "request_rate": {
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "bucket_ms",
+          "request_rate",
+          "error_rate",
+          "latency",
+          "cpu",
+          "memory",
+          "custom"
         ],
         "type": "object"
       },
@@ -987,6 +1387,197 @@
           "created_at",
           "settings",
           "role"
+        ],
+        "type": "object"
+      },
+      "OverviewResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "bucket_ms": {
+            "type": "integer"
+          },
+          "errors_series": {
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "type": "array"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/OverviewTotals"
+          },
+          "recent_alerts": {
+            "items": {
+              "$ref": "#/components/schemas/AlertEvent"
+            },
+            "type": "array"
+          },
+          "recent_critical_errors": {
+            "items": {
+              "$ref": "#/components/schemas/Issue"
+            },
+            "type": "array"
+          },
+          "requests_series": {
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "type": "array"
+          },
+          "service_health": {
+            "items": {
+              "$ref": "#/components/schemas/ServiceHealth"
+            },
+            "type": "array"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/OverviewTotals"
+          }
+        },
+        "required": [
+          "totals",
+          "previous",
+          "bucket_ms",
+          "requests_series",
+          "errors_series",
+          "service_health",
+          "recent_critical_errors",
+          "recent_alerts"
+        ],
+        "type": "object"
+      },
+      "OverviewTotals": {
+        "additionalProperties": false,
+        "properties": {
+          "avg_response_ms": {
+            "type": "number"
+          },
+          "error_rate": {
+            "type": "number"
+          },
+          "errors": {
+            "type": "integer"
+          },
+          "logs": {
+            "type": "integer"
+          },
+          "requests": {
+            "type": "integer"
+          },
+          "traces": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "errors",
+          "error_rate",
+          "logs",
+          "requests",
+          "avg_response_ms",
+          "traces"
+        ],
+        "type": "object"
+      },
+      "PageErrorEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ErrorEvent"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "PageIssue": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Issue"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "PageLogEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/LogEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "PageTraceSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TraceSummary"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "next_cursor"
         ],
         "type": "object"
       },
@@ -1179,6 +1770,30 @@
         },
         "type": "object"
       },
+      "Series": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "points": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "points"
+        ],
+        "type": "object"
+      },
       "Service": {
         "additionalProperties": false,
         "properties": {
@@ -1232,6 +1847,66 @@
           "environments",
           "created_at",
           "last_seen_at"
+        ],
+        "type": "object"
+      },
+      "ServiceHealth": {
+        "additionalProperties": false,
+        "properties": {
+          "error_rate": {
+            "type": "number"
+          },
+          "language": {
+            "type": "string"
+          },
+          "last_seen_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "p95_ms": {
+            "type": "number"
+          },
+          "request_count": {
+            "type": "integer"
+          },
+          "service": {
+            "type": "string"
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "service",
+          "language",
+          "status",
+          "request_count",
+          "error_rate",
+          "p95_ms",
+          "last_seen_at"
+        ],
+        "type": "object"
+      },
+      "ServiceRef": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
         ],
         "type": "object"
       },
@@ -1387,6 +2062,94 @@
         ],
         "type": "object"
       },
+      "Span": {
+        "additionalProperties": false,
+        "properties": {
+          "attributes": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "duration_ms": {
+            "type": "number"
+          },
+          "environment": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parent_span_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service": {
+            "type": "string"
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "span_id": {
+            "type": "string"
+          },
+          "start": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "status_message": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "trace_id",
+          "span_id",
+          "parent_span_id",
+          "service_id",
+          "service",
+          "environment",
+          "name",
+          "kind",
+          "start",
+          "duration_ms",
+          "status",
+          "status_message",
+          "attributes"
+        ],
+        "type": "object"
+      },
+      "StackFrame": {
+        "additionalProperties": false,
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "function": {
+            "type": "string"
+          },
+          "in_project": {
+            "type": "boolean"
+          },
+          "line": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "function",
+          "file",
+          "line",
+          "in_project"
+        ],
+        "type": "object"
+      },
       "SystemRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1427,6 +2190,27 @@
         ],
         "type": "object"
       },
+      "TestEventRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "environment": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "TestEventResult": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "accepted"
+        ],
+        "type": "object"
+      },
       "TokenRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1436,6 +2220,182 @@
         },
         "required": [
           "token"
+        ],
+        "type": "object"
+      },
+      "Trace": {
+        "additionalProperties": false,
+        "properties": {
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/TraceError"
+            },
+            "type": "array"
+          },
+          "spans": {
+            "items": {
+              "$ref": "#/components/schemas/Span"
+            },
+            "type": "array"
+          },
+          "trace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "trace_id",
+          "spans",
+          "errors"
+        ],
+        "type": "object"
+      },
+      "TraceError": {
+        "additionalProperties": false,
+        "properties": {
+          "error_type": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "issue_id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "span_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "issue_id",
+          "event_id",
+          "span_id",
+          "error_type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "TraceSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "duration_ms": {
+            "type": "number"
+          },
+          "environment": {
+            "type": "string"
+          },
+          "error_count": {
+            "type": "integer"
+          },
+          "root_name": {
+            "type": "string"
+          },
+          "root_service": {
+            "type": "string"
+          },
+          "services": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "span_count": {
+            "type": "integer"
+          },
+          "start": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "trace_id",
+          "root_service",
+          "root_name",
+          "start",
+          "duration_ms",
+          "span_count",
+          "error_count",
+          "services",
+          "environment"
+        ],
+        "type": "object"
+      },
+      "UsageDay": {
+        "additionalProperties": false,
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "errors": {
+            "type": "integer"
+          },
+          "logs": {
+            "type": "integer"
+          },
+          "metrics": {
+            "type": "integer"
+          },
+          "spans": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "date",
+          "logs",
+          "errors",
+          "spans",
+          "metrics"
+        ],
+        "type": "object"
+      },
+      "UsageResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "days": {
+            "items": {
+              "$ref": "#/components/schemas/UsageDay"
+            },
+            "type": "array"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/UsageTotals"
+          }
+        },
+        "required": [
+          "days",
+          "totals"
+        ],
+        "type": "object"
+      },
+      "UsageTotals": {
+        "additionalProperties": false,
+        "properties": {
+          "errors": {
+            "type": "integer"
+          },
+          "logs": {
+            "type": "integer"
+          },
+          "metrics": {
+            "type": "integer"
+          },
+          "spans": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "logs",
+          "errors",
+          "spans",
+          "metrics"
         ],
         "type": "object"
       },
@@ -1465,6 +2425,26 @@
           "name",
           "email_verified",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "UserRef": {
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "email"
         ],
         "type": "object"
       },
@@ -2462,7 +3442,7 @@
             "session": []
           }
         ],
-        "summary": "Send a test notification (not available yet: 501)",
+        "summary": "Send a test notification to a destination",
         "x-min-role": "member"
       }
     },
@@ -3272,8 +4252,18 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AlertEvent"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -3291,7 +4281,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "When alert rules fired, newest first",
         "x-min-role": "viewer"
       }
     },
@@ -3499,8 +4489,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageIssue"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -3518,7 +4515,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "Issues seen in the range (?status=\u0026q=\u0026sort=last_seen|first_seen|count\u0026cursor=\u0026limit=)",
         "x-min-role": "viewer"
       }
     },
@@ -3552,8 +4549,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -3571,7 +4575,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "An issue; count and trend cover the range",
         "x-min-role": "viewer"
       }
     },
@@ -3605,8 +4609,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageErrorEvent"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -3624,7 +4635,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "An issue's occurrences, newest first (?environment=\u0026cursor=\u0026limit=; default range: 7 days)",
         "x-min-role": "viewer"
       }
     },
@@ -3658,8 +4669,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEvent"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -3677,7 +4695,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "One event",
         "x-min-role": "viewer"
       }
     },
@@ -3825,8 +4843,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageLogEntry"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -3844,7 +4869,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "Log lines, newest first (?severity=\u0026q=\u0026trace_id=\u0026span_id=\u0026cursor=\u0026limit=)",
         "x-min-role": "viewer"
       }
     },
@@ -3870,8 +4895,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogHistogram"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -3889,7 +4921,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "Log lines per time bucket and severity (?severity=)",
         "x-min-role": "viewer"
       }
     },
@@ -3915,8 +4947,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetricsResponse"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -3934,7 +4973,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "Request rate, error rate and latency from traces; CPU, memory and custom metrics from OTLP metrics",
         "x-min-role": "viewer"
       }
     },
@@ -3960,8 +4999,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewResponse"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -3979,7 +5025,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "Project overview (?environment=\u0026service_id=)",
         "x-min-role": "viewer"
       }
     },
@@ -4533,6 +5579,76 @@
         "x-min-role": "admin"
       }
     },
+    "/api/v1/orgs/{org}/projects/{project}/services/{service}/test-event": {
+      "post": {
+        "operationId": "postOrgsByOrgProjectsByProjectServicesByServiceTestEvent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "service",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestEventRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestEventResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Store a test log line and error from the service, as its SDK would",
+        "x-min-role": "member"
+      }
+    },
     "/api/v1/orgs/{org}/projects/{project}/traces": {
       "get": {
         "operationId": "getOrgsByOrgProjectsByProjectTraces",
@@ -4555,8 +5671,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageTraceSummary"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -4574,7 +5697,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "Traces with a span starting in the range, newest first (?status=ok|error\u0026min_duration=\u003cms\u003e\u0026q=\u0026cursor=\u0026limit=)",
         "x-min-role": "viewer"
       }
     },
@@ -4608,8 +5731,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trace"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -4627,7 +5757,7 @@
             "session": []
           }
         ],
-        "summary": "Telemetry query (not available yet: 501)",
+        "summary": "A trace's spans and the errors reported in it",
         "x-min-role": "viewer"
       }
     },
@@ -4645,8 +5775,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Done"
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageResponse"
+                }
+              }
+            },
+            "description": "OK"
           },
           "default": {
             "content": {
@@ -4664,7 +5801,7 @@
             "session": []
           }
         ],
-        "summary": "Ingestion usage (telemetry query API, not available yet: 501)",
+        "summary": "Events ingested per UTC day (?days=1..31, default 14)",
         "x-min-role": "viewer"
       }
     },

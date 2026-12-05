@@ -403,3 +403,34 @@ func Slugify(name string) string {
 func NormalizeSlug(slug string) string {
 	return strings.ToLower(strings.TrimSpace(slug))
 }
+
+// AlertIncident is one period during which an alert rule's condition held.
+// The evaluator opens it when the rule starts firing and resolves it when
+// the condition clears; notifications go out at both moments.
+type AlertIncident struct {
+	ID        ID
+	OrgID     ID
+	ProjectID ID
+	RuleID    ID
+	// RuleName, RuleType and Severity are copied from the rule, so history
+	// stays readable after the rule changes or is deleted.
+	RuleName string
+	RuleType AlertRuleType
+	Severity AlertSeverity
+	// Value is the latest measurement, such as "12.5% errors".
+	Value       string
+	TriggeredAt time.Time
+	// ResolvedAt is zero while the incident is open.
+	ResolvedAt time.Time
+	// Pending lists the destinations not yet told about the incident's
+	// current state (firing, or resolved once ResolvedAt is set).
+	Pending []ID
+	// Attempts counts delivery rounds for the current state; LastError is
+	// the latest delivery failure.
+	Attempts  int
+	LastError string
+	UpdatedAt time.Time
+}
+
+// Open reports whether the incident is still firing.
+func (i AlertIncident) Open() bool { return i.ResolvedAt.IsZero() }

@@ -270,9 +270,11 @@ func TestProjectsServicesKeysOverHTTP(t *testing.T) {
 		t.Error("rotation returned the same secret")
 	}
 
-	// Telemetry routes exist, check access and say they are not available.
-	if code, _, eb := c.do("GET", "/orgs/"+org+"/projects/"+p.ID+"/logs", nil, nil); code != 501 || eb.Error.Code != "not_implemented" {
-		t.Errorf("telemetry query = %d %+v", code, eb)
+	// Without telemetry storage, queries answer with empty results.
+	var logs Page[LogEntry]
+	c.must("GET", "/orgs/"+org+"/projects/"+p.ID+"/logs", nil, &logs, 200)
+	if len(logs.Items) != 0 || logs.Total != 0 || logs.NextCursor != nil {
+		t.Errorf("logs without telemetry = %+v", logs)
 	}
 
 	// Delete needs the slug.

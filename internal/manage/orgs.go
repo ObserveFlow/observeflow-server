@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/mail"
 	"net/url"
 	"regexp"
@@ -514,10 +515,15 @@ func (s *Service) TestDestination(ctx context.Context, a Actor, orgID, id contro
 	if _, err := s.member(ctx, a, orgID, control.RoleMember); err != nil {
 		return err
 	}
-	if _, err := s.store.Destinations().Get(ctx, orgID, id); err != nil {
+	d, err := s.store.Destinations().Get(ctx, orgID, id)
+	if err != nil {
 		return fromStore(err, "destination", nil)
 	}
-	return &Error{Kind: KindNotImplemented, Code: "not_implemented", Message: "alert delivery is not available yet, so test notifications cannot be sent"}
+	return s.deliver(ctx, d, Notification{
+		Title:    "ObserveFlow test notification",
+		Text:     fmt.Sprintf("%s sent this test to the destination %q. Alerts from ObserveFlow will arrive here.", a.User.Name, d.Name),
+		Severity: "info",
+	})
 }
 
 // MaskTarget hides the secret part of a destination's target.

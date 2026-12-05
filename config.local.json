@@ -2,7 +2,7 @@
     "environment": "development",
     "server": { "listen_address": "127.0.0.1:8080", "insecure": true },
     "storage": {
-      "telemetry": { "type": "devlog" },
+      "telemetry": { "type": "memory" },
       "control": { "type": "memory" }
     },
     "management": {

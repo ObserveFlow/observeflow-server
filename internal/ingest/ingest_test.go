@@ -95,7 +95,7 @@ func TestNotifyStoresValidEvents(t *testing.T) {
 		t.Fatalf("response = %v, want 2 accepted", res)
 	}
 
-	got := store.Events()
+	got := store.All()
 	if len(got) != 2 {
 		t.Fatalf("stored %d events, want 2", len(got))
 	}
@@ -140,7 +140,7 @@ func TestNotifyDefaultsEnvironment(t *testing.T) {
 	if _, err := svc.Notify(authed(), req); err != nil {
 		t.Fatal(err)
 	}
-	if env := store.Events()[0].Source.Environment; env != "production" {
+	if env := store.All()[0].Source.Environment; env != "production" {
 		t.Errorf("Environment = %q, want production", env)
 	}
 }
@@ -163,8 +163,8 @@ func TestNotifyRejectsInvalidEventsIndividually(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
-	if res.GetAcceptedCount() != 1 || store.Count("booking") != 1 {
-		t.Errorf("accepted %d, stored %d; want 1 and 1", res.GetAcceptedCount(), store.Count("booking"))
+	if res.GetAcceptedCount() != 1 || store.CountProject("booking") != 1 {
+		t.Errorf("accepted %d, stored %d; want 1 and 1", res.GetAcceptedCount(), store.CountProject("booking"))
 	}
 	want := map[int32]observeflowv1.RejectionReason{
 		0: observeflowv1.RejectionReason_REJECTION_REASON_INVALID_EVENT_ID,
@@ -229,7 +229,7 @@ func TestNotifyRequestErrors(t *testing.T) {
 			if code := status.Code(err); code != tt.want {
 				t.Errorf("code = %v (%v), want %v", code, err, tt.want)
 			}
-			if store.Count("booking") != 0 {
+			if store.CountProject("booking") != 0 {
 				t.Error("events were stored for a failed request")
 			}
 		})
@@ -248,7 +248,7 @@ func TestNotifyRateLimit(t *testing.T) {
 	if status.Code(err) != codes.ResourceExhausted {
 		t.Errorf("over the limit: code = %v, want ResourceExhausted", status.Code(err))
 	}
-	if n := store.Count("booking"); n != 2 {
+	if n := store.CountProject("booking"); n != 2 {
 		t.Errorf("stored %d events, want 2", n)
 	}
 }
@@ -330,7 +330,7 @@ func TestNotifyWithScopedKey(t *testing.T) {
 	if _, err := svc.Notify(ctx, req); err != nil {
 		t.Fatalf("Notify without service: %v", err)
 	}
-	events := store.Events()
+	events := store.All()
 	if len(events) != 2 {
 		t.Fatalf("stored %d events, want 2", len(events))
 	}

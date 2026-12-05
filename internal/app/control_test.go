@@ -70,7 +70,7 @@ func TestIngestWithControlPlaneKeys(t *testing.T) {
 	if err != nil || res.GetAcceptedCount() != 1 {
 		t.Fatalf("Notify with a control plane key: %v %+v", err, res)
 	}
-	ev := b.Events()[0]
+	ev := b.All()[0]
 	if ev.OrgID != key.OrgID || ev.ProjectID != key.ProjectID || ev.ServiceID != key.ServiceID || ev.EnvironmentID != key.EnvironmentID {
 		t.Errorf("tenant fields = %q %q %q %q", ev.OrgID, ev.ProjectID, ev.ServiceID, ev.EnvironmentID)
 	}
@@ -82,7 +82,7 @@ func TestIngestWithControlPlaneKeys(t *testing.T) {
 	if res, err := notifyGRPC(t, r, configKey, eventRequest("legacy-svc", "staging")); err != nil || res.GetAcceptedCount() != 1 {
 		t.Fatalf("Notify with a config key: %v %+v", err, res)
 	}
-	if ev := b.Events()[1]; ev.Source.Service != "legacy-svc" || ev.OrgID != "" {
+	if ev := b.All()[1]; ev.Source.Service != "legacy-svc" || ev.OrgID != "" {
 		t.Errorf("legacy event = %+v", ev)
 	}
 
@@ -132,5 +132,43 @@ func TestSeparateManagementListener(t *testing.T) {
 	}
 	if code := get(a.Addr().String()); code != http.StatusNotFound {
 		t.Errorf("ingestion listener serves the management API: %d", code)
+	}
+}
+
+func TestAlertEvaluatorRunsWithTheServer(t *testing.T) {
+	cfg, _ := testConfig(t)
+	cfg.Alerts = config.Alerts{Evaluate: true, Interval: config.Duration(20 * time.Millisecond)}
+	store := controlmemory.New()
+	a, err := build(cfg, testLogger(t), &factory.Stores{Telemetry: newTestBackend(), Control: store}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := serve(t, a)
+	// The server's evaluator holds the lease, so another instance cannot take it.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		ok, err := store.Leases().Acquire(t.Context(), "alert-evaluator", "another-instance", time.Second, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the server never took the alert evaluator lease")
+		}
+		// We took it ourselves before the server did; let it expire.
+		time.Sleep(1100 * time.Millisecond)
+	}
+	if err := r.shutdown(); err != nil {
+		t.Errorf("shutdown: %v", err)
+	}
+	if a.evaluatorDone == nil {
+		t.Fatal("no evaluator started")
+	}
+	select {
+	case <-a.evaluatorDone:
+	default:
+		t.Error("the evaluator still runs after shutdown")
 	}
 }

@@ -51,7 +51,7 @@ func TestSDKEndToEnd(t *testing.T) {
 		t.Fatalf("Error with too many fields: %v", err)
 	}
 
-	events := b.Events()
+	events := b.All()
 	if len(events) != 4 {
 		t.Fatalf("stored %d events, want 4", len(events))
 	}

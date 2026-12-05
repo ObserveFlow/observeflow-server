@@ -325,3 +325,49 @@ func (d auditDoc) record() control.AuditEntry {
 	return control.AuditEntry{ID: d.ID, OrgID: d.OrgID, ActorID: d.ActorID, ActorName: d.ActorName, Action: d.Action, TargetType: d.TargetType,
 		TargetID: d.TargetID, TargetLabel: d.TargetLabel, IP: d.IP, CreatedAt: utc(d.CreatedAt)}
 }
+
+type incidentDoc struct {
+	ID          string     `bson:"_id"`
+	OrgID       string     `bson:"org_id"`
+	ProjectID   string     `bson:"project_id"`
+	RuleID      string     `bson:"rule_id"`
+	RuleName    string     `bson:"rule_name"`
+	RuleType    string     `bson:"rule_type"`
+	Severity    string     `bson:"severity"`
+	Value       string     `bson:"value"`
+	TriggeredAt time.Time  `bson:"triggered_at"`
+	ResolvedAt  *time.Time `bson:"resolved_at"`
+	Pending     []string   `bson:"pending"`
+	Attempts    int        `bson:"attempts"`
+	LastError   string     `bson:"last_error,omitempty"`
+	UpdatedAt   time.Time  `bson:"updated_at"`
+	// Open and Active are derived, for indexes: Active means open or with
+	// notifications to send.
+	Open   bool `bson:"open"`
+	Active bool `bson:"active"`
+}
+
+func toIncidentDoc(i control.AlertIncident) incidentDoc {
+	pending := i.Pending
+	if pending == nil {
+		pending = []string{}
+	}
+	return incidentDoc{
+		ID: i.ID, OrgID: i.OrgID, ProjectID: i.ProjectID, RuleID: i.RuleID, RuleName: i.RuleName, RuleType: string(i.RuleType),
+		Severity: string(i.Severity), Value: i.Value, TriggeredAt: utc(i.TriggeredAt), ResolvedAt: tp(i.ResolvedAt),
+		Pending: pending, Attempts: i.Attempts, LastError: i.LastError, UpdatedAt: utc(i.UpdatedAt),
+		Open: i.Open(), Active: i.Open() || len(i.Pending) > 0,
+	}
+}
+
+func (d incidentDoc) record() control.AlertIncident {
+	var pending []control.ID
+	if len(d.Pending) > 0 {
+		pending = d.Pending
+	}
+	return control.AlertIncident{
+		ID: d.ID, OrgID: d.OrgID, ProjectID: d.ProjectID, RuleID: d.RuleID, RuleName: d.RuleName, RuleType: control.AlertRuleType(d.RuleType),
+		Severity: control.AlertSeverity(d.Severity), Value: d.Value, TriggeredAt: utc(d.TriggeredAt), ResolvedAt: tv(d.ResolvedAt),
+		Pending: pending, Attempts: d.Attempts, LastError: d.LastError, UpdatedAt: utc(d.UpdatedAt),
+	}
+}

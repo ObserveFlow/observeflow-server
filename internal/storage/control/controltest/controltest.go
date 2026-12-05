@@ -43,6 +43,8 @@ func Run(t *testing.T, newStore NewStore) {
 		{"api keys", testAPIKeys},
 		{"alert rules and destinations", testAlertRules},
 		{"issue states", testIssueStates},
+		{"alert incidents", testAlertIncidents},
+		{"leases", testLeases},
 		{"audit log", testAuditLog},
 		{"transactions", testTransactions},
 		{"returned records are copies", testCopies},
@@ -516,6 +518,7 @@ func testDeleteProject(t *testing.T, s control.Store) {
 	must(t, s.Projects().Create(ctx, other))
 	rule := addRule(t, s, w, "")
 	must(t, s.IssueStates().Put(ctx, control.IssueState{OrgID: w.org.ID, ProjectID: w.project.ID, Fingerprint: "f1", Status: control.IssueResolved}))
+	must(t, s.AlertIncidents().Create(ctx, control.AlertIncident{ID: control.NewID(), OrgID: w.org.ID, ProjectID: w.project.ID, RuleID: rule.ID, TriggeredAt: t0}))
 
 	must(t, s.Projects().Delete(ctx, w.org.ID, w.project.ID))
 	_, err := s.Services().Get(ctx, w.org.ID, w.service.ID)
@@ -526,6 +529,9 @@ func testDeleteProject(t *testing.T, s control.Store) {
 	wantErr(t, err, control.ErrNotFound)
 	_, err = s.IssueStates().Get(ctx, w.org.ID, w.project.ID, "f1")
 	wantErr(t, err, control.ErrNotFound)
+	if got, _ := s.AlertIncidents().ListByProject(ctx, w.org.ID, w.project.ID, t0.Add(-time.Hour), t0.Add(time.Hour), 10); len(got) != 0 {
+		t.Errorf("incidents of a deleted project remain: %+v", got)
+	}
 	if _, err := s.Projects().Get(ctx, w.org.ID, other.ID); err != nil {
 		t.Errorf("sibling project deleted: %v", err)
 	}
@@ -810,5 +816,108 @@ func testCopies(t *testing.T, s control.Store) {
 	must(t, err)
 	if org2.Settings.AllowedEmailDomains[0] != "example.com" {
 		t.Fatalf("organization settings share memory with the store")
+	}
+}
+
+func testAlertIncidents(t *testing.T, s control.Store) {
+	ctx := t.Context()
+	w := newWorld(t, s)
+	other := newWorld(t, s)
+	rule := addRule(t, s, w, "")
+	disabled := addRule(t, s, other, "")
+	disabled.Enabled = false
+	_, err := s.AlertRules().Update(ctx, disabled)
+	must(t, err)
+	enabled, err := s.AlertRules().ListEnabled(ctx)
+	must(t, err)
+	if len(enabled) != 1 || enabled[0].ID != rule.ID {
+		t.Errorf("ListEnabled = %+v", enabled)
+	}
+
+	inc := control.AlertIncident{ID: control.NewID(), OrgID: w.org.ID, ProjectID: w.project.ID, RuleID: rule.ID, RuleName: "Errors",
+		RuleType: control.AlertErrorRate, Severity: control.AlertCritical, Value: "12.0% errors", TriggeredAt: t0,
+		Pending: []control.ID{"d1", "d2"}, UpdatedAt: t0}
+	must(t, s.AlertIncidents().Create(ctx, inc))
+	second := inc
+	second.ID = control.NewID()
+	wantConflict(t, s.AlertIncidents().Create(ctx, second), "rule_id")
+	missing := inc
+	missing.ID, missing.ProjectID = control.NewID(), other.project.ID
+	wantErr(t, s.AlertIncidents().Create(ctx, missing), control.ErrNotFound)
+
+	active, err := s.AlertIncidents().Active(ctx)
+	must(t, err)
+	if len(active) != 1 || !reflect.DeepEqual(active[0], inc) {
+		t.Fatalf("Active = %+v, want %+v", active, inc)
+	}
+
+	// Resolved with notifications pending: still active.
+	inc.ResolvedAt, inc.Value, inc.Pending, inc.Attempts, inc.LastError, inc.UpdatedAt = t0.Add(30*time.Minute), "1.0% errors", []control.ID{"d2"}, 2, "timeout", t0.Add(30*time.Minute)
+	inc.RuleName = "renamed" // not updated
+	must(t, s.AlertIncidents().Update(ctx, inc))
+	active, _ = s.AlertIncidents().Active(ctx)
+	if len(active) != 1 || active[0].RuleName != "Errors" || active[0].Open() || active[0].Attempts != 2 || active[0].LastError != "timeout" || !reflect.DeepEqual(active[0].Pending, []control.ID{"d2"}) {
+		t.Errorf("after resolving = %+v", active)
+	}
+	// The rule can open a new incident once the first is resolved.
+	second.TriggeredAt = t0.Add(2 * time.Hour)
+	must(t, s.AlertIncidents().Create(ctx, second))
+
+	inc.Pending = nil
+	must(t, s.AlertIncidents().Update(ctx, inc))
+	active, _ = s.AlertIncidents().Active(ctx)
+	if len(active) != 1 || active[0].ID != second.ID {
+		t.Errorf("Active after delivery = %+v", active)
+	}
+
+	list := func(from, to time.Time) []control.ID {
+		got, err := s.AlertIncidents().ListByProject(ctx, w.org.ID, w.project.ID, from, to, 10)
+		must(t, err)
+		var ids []control.ID
+		for _, i := range got {
+			ids = append(ids, i.ID)
+		}
+		return ids
+	}
+	if got := list(t0.Add(-time.Hour), t0.Add(3*time.Hour)); !slices.Equal(got, []control.ID{second.ID, inc.ID}) {
+		t.Errorf("all = %v", got)
+	}
+	if got := list(t0.Add(time.Hour), t0.Add(3*time.Hour)); !slices.Equal(got, []control.ID{second.ID}) {
+		t.Errorf("after the first resolved = %v", got)
+	}
+	if got := list(t0.Add(-time.Hour), t0.Add(time.Hour)); !slices.Equal(got, []control.ID{inc.ID}) {
+		t.Errorf("before the second triggered = %v", got)
+	}
+	if got, _ := s.AlertIncidents().ListByProject(ctx, other.org.ID, w.project.ID, t0, t0.Add(3*time.Hour), 10); len(got) != 0 {
+		t.Errorf("visible from another organization: %+v", got)
+	}
+	wantErr(t, s.AlertIncidents().Update(ctx, control.AlertIncident{ID: control.NewID(), OrgID: w.org.ID}), control.ErrNotFound)
+}
+
+func testLeases(t *testing.T, s control.Store) {
+	ctx := t.Context()
+	got := func(holder string, at time.Time) bool {
+		t.Helper()
+		ok, err := s.Leases().Acquire(ctx, "alerts", holder, time.Minute, at)
+		must(t, err)
+		return ok
+	}
+	if !got("a", t0) {
+		t.Fatal("a could not take a free lease")
+	}
+	if got("b", t0.Add(30*time.Second)) {
+		t.Error("b took a's valid lease")
+	}
+	if !got("a", t0.Add(45*time.Second)) {
+		t.Error("a could not renew its lease")
+	}
+	if got("b", t0.Add(90*time.Second)) {
+		t.Error("b took the renewed lease before it expired")
+	}
+	if !got("b", t0.Add(2*time.Minute)) {
+		t.Error("b could not take the expired lease")
+	}
+	if ok, _ := s.Leases().Acquire(ctx, "other", "a", time.Minute, t0); !ok {
+		t.Error("leases with different names interfere")
 	}
 }

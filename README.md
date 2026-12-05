@@ -7,7 +7,7 @@ An internal replacement for Bugsnag: applications send log and error events to a
 | ObserveFlow service | this repository (`cmd/observeflow`, `internal/`) | Ready to deploy |
 | Contract (`.proto` and generated Go code) | [observeflow-proto](https://github.com/ObserveFlow/observeflow-proto) | Done |
 | Go SDK | [observeflow-go](https://github.com/ObserveFlow/observeflow-go) | Ready to use |
-| Web UI | [observeflow-ui](https://github.com/ObserveFlow/observeflow-ui) | Not started |
+| Web UI | [observeflow-ui](https://github.com/ObserveFlow/observeflow-ui) | Done (mock + http control plane; telemetry views need query API) |
 
 - **Step-by-step setup (install the service with `go install`, add the SDK to your service):** [docs/setup_guide.md](docs/setup_guide.md)
 - **Reporting from a Go service:** [observeflow-go](https://github.com/ObserveFlow/observeflow-go#readme)
@@ -38,13 +38,19 @@ Then look at it with `mongosh observeflow_dev --eval 'db.events.find()'`.
 
 ```
 cmd/observeflow/               service binary: serve, check-config, keygen, version
-internal/app/                  HTTP server, TLS, health checks, interceptors, graceful shutdown
+internal/app/                  listeners: ingest (gRPC, HTTP JSON, OTLP) + management (Gin) + optional UI
+internal/httpapi/              management REST (/api/v1): route table, sessions, OpenAPI
+internal/manage/               control-plane rules: auth, orgs, projects, keys, alerts, audit
+internal/storage/control/      control-plane store (MongoDB or memory)
 internal/config/               JSON configuration: defaults and validation
-internal/auth/                 API keys and per-project rate limits
-internal/ingest/               the Notify RPC: conversion, validation, per-event rejections
+internal/auth/                 ingestion API keys (Bearer) and rate limits
+internal/ingest/               the Notify RPC (gRPC and HTTP JSON): conversion, validation, per-event rejections
+internal/otlp/                 OpenTelemetry traces and metrics (OTLP over gRPC and HTTP)
 internal/event/                internal event type, validation rules, redaction
-internal/storage/mongostore/   MongoDB storage: documents, indexes, retention
+internal/storage/mongostore/   telemetry write path: documents, indexes, retention
 internal/processor/            in-memory (tests) and log-only (development) storage, shared tests
 deploy/                        example configs and a systemd unit
 docs/                          setup, API, operations and design documents
+
+Workspace-wide build status: [../docs/build-status.md](../docs/build-status.md)
 ```

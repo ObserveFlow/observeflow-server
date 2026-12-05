@@ -8,10 +8,30 @@ import (
 	"log/slog"
 
 	"github.com/ObserveFlow/observeflow-server/internal/event"
+	"github.com/ObserveFlow/observeflow-server/internal/telemetry"
 )
 
+// Processor keeps nothing, so every query finds no events, spans or metrics.
 type Processor struct {
+	telemetry.Empty
+	telemetry.EmptySignals
 	logger *slog.Logger
+}
+
+// WriteSpans logs how many spans arrived and drops them.
+func (p *Processor) WriteSpans(ctx context.Context, spans []telemetry.Span) error {
+	if len(spans) > 0 {
+		p.logger.InfoContext(ctx, "spans", "count", len(spans), "service", spans[0].Service, "first", spans[0].Name)
+	}
+	return nil
+}
+
+// WriteMetrics logs how many metric points arrived and drops them.
+func (p *Processor) WriteMetrics(ctx context.Context, points []telemetry.MetricPoint) error {
+	if len(points) > 0 {
+		p.logger.InfoContext(ctx, "metric points", "count", len(points), "service", points[0].Service, "first", points[0].Name)
+	}
+	return nil
 }
 
 func New(logger *slog.Logger) *Processor {

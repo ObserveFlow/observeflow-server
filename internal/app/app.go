@@ -5,6 +5,9 @@
 package app
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"os"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -29,6 +32,7 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/httpapi"
 	"github.com/ObserveFlow/observeflow-server/internal/ingest"
 	"github.com/ObserveFlow/observeflow-server/internal/mail"
+	"github.com/ObserveFlow/observeflow-server/internal/otlp"
 	"github.com/ObserveFlow/observeflow-server/internal/manage"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/factory"
 )
@@ -57,6 +61,12 @@ type App struct {
 
 	stopFlusher context.CancelFunc
 	flusherDone chan struct{}
+
+	// manager runs the alert evaluator when it is configured; nil without
+	// a control plane.
+	manager       *manage.Service
+	stopEvaluator context.CancelFunc
+	evaluatorDone chan struct{}
 }
 
 type Options struct {
@@ -110,17 +120,42 @@ func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores, opts
 	})
 
 	a := &App{cfg: cfg, logger: logger, stores: stores, keys: keys}
+	// gRPC and HTTP ingestion share one in-flight limit.
+	slots := make(chan struct{}, l.MaxInFlightRequests)
 	a.grpc = grpcapi.NewServer(grpcapi.Options{
 		Keys:                keys,
 		Logger:              logger,
 		MaxRecvMsgSize:      l.MaxRequestBytes,
 		MaxInFlightRequests: l.MaxInFlightRequests,
+		Slots:               slots,
 	})
 	grpcapi.Register(a.grpc, svc)
+	// Notify also takes plain HTTP POSTs with JSON or protobuf, for services
+	// without a gRPC client.
+	notifyHTTP := svc.HTTPHandler(ingest.HTTPOptions{Keys: keys, MaxBodyBytes: int64(l.MaxRequestBytes), Slots: slots, Logger: logger})
+
+	// Traces and metrics arrive in OpenTelemetry's protocol, over gRPC on
+	// this server and over HTTP at /v1/traces and /v1/metrics.
+	receiver := otlp.NewReceiver(stores.Telemetry, otlp.Options{
+		MaxItemsPerRequest:    l.MaxOTLPItemsPerRequest,
+		MaxAttributes:         l.MaxAttributes,
+		MaxAttributeKeyLength: l.MaxAttributeKeyLength,
+		MaxClockSkew:          l.MaxClockSkew.Std(),
+		ProcessingTimeout:     l.ProcessingTimeout.Std(),
+		Redactor:              event.NewRedactor(cfg.Redaction.Filters),
+		RateLimiter:           auth.NewRateLimiter(cfg.RateLimit.OTLPItemsPerSecond, cfg.RateLimit.OTLPBurst),
+		Logger:                logger,
+	})
+	grpcapi.RegisterOTLP(a.grpc, receiver, receiver.Metrics())
+	// Decompressed OTLP bodies may be larger than what arrived.
+	otlpHTTP := receiver.HTTPHandler(keys, int64(l.MaxRequestBytes)*8)
 
 	telemetryHTTP := http.NewServeMux()
 	telemetryHTTP.HandleFunc("GET /healthz", a.handleHealth)
 	telemetryHTTP.HandleFunc("GET /readyz", a.handleReady)
+	telemetryHTTP.Handle(ingest.NotifyPath, notifyHTTP)
+	telemetryHTTP.Handle("POST "+otlp.TracesPath, otlpHTTP)
+	telemetryHTTP.Handle("POST "+otlp.MetricsPath, otlpHTTP)
 
 	s := cfg.Server
 	protocols := new(http.Protocols)
@@ -158,9 +193,12 @@ func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores, opts
 
 	if stores.Control != nil {
 		manager := manage.New(manage.Options{
-			Store: stores.Control, Mailer: mail.New(cfg.Mail, logger), Logger: logger,
+			Store: stores.Control, Telemetry: stores.Telemetry, Signals: stores.Telemetry, Events: stores.Telemetry,
+			Mailer: mail.New(cfg.Mail, logger), Logger: logger,
 			Auth: cfg.Auth, Version: opts.Version, PublicURL: cfg.Management.PublicURL,
+			RecordedAlerts: cfg.Alerts.Evaluate,
 		})
+		a.manager = manager
 		api, err := httpapi.New(httpapi.Options{Service: manager, Config: cfg.Management, Secure: s.TLS != nil, Logger: logger})
 		if err != nil {
 			return nil, err
@@ -171,6 +209,10 @@ func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores, opts
 			engine.Use(gin.Recovery())
 			engine.GET("/healthz", gin.WrapF(a.handleHealth))
 			engine.GET("/readyz", gin.WrapF(a.handleReady))
+			engine.POST(ingest.NotifyPath, gin.WrapH(notifyHTTP))
+			engine.OPTIONS(ingest.NotifyPath, gin.WrapH(notifyHTTP))
+			engine.POST(otlp.TracesPath, gin.WrapH(otlpHTTP))
+			engine.POST(otlp.MetricsPath, gin.WrapH(otlpHTTP))
 			api.Register(engine)
 			if dir := cfg.Management.UIDir; dir != "" {
 				ui, err := httpapi.UIHandler(dir)
@@ -260,6 +302,15 @@ func (a *App) Serve(ctx context.Context) error {
 		defer close(a.flusherDone)
 		a.keys.RunFlusher(flushCtx, lastUsedFlushInterval)
 	}()
+	if a.manager != nil && a.cfg.Alerts.Evaluate {
+		// Like the flusher, it stops after the servers, before storage closes.
+		evalCtx, stopEval := context.WithCancel(context.Background())
+		a.stopEvaluator, a.evaluatorDone = stopEval, make(chan struct{})
+		go func() {
+			defer close(a.evaluatorDone)
+			a.manager.RunAlertEvaluator(evalCtx, a.cfg.Alerts.Interval.Std(), evaluatorHolder())
+		}()
+	}
 
 	servers, listeners := a.servers()
 	served := make(chan error, len(servers))
@@ -321,6 +372,10 @@ func (a *App) Serve(ctx context.Context) error {
 }
 
 func (a *App) closeStores() {
+	if a.stopEvaluator != nil {
+		a.stopEvaluator()
+		<-a.evaluatorDone
+	}
 	if a.stopFlusher != nil {
 		a.stopFlusher()
 		<-a.flusherDone
@@ -361,4 +416,12 @@ func (a *App) handleReady(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = io.WriteString(w, "ok\n")
+}
+
+// evaluatorHolder names this instance for the alert evaluator lease.
+func evaluatorHolder() string {
+	host, _ := os.Hostname()
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return host + "/" + hex.EncodeToString(b)
 }

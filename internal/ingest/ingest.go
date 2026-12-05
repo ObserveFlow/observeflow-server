@@ -127,6 +127,7 @@ func (s *Service) Notify(ctx context.Context, req *observeflowv1.NotifyRequest) 
 		ev.Source = source
 		ev.ReceivedAt = now
 		s.opts.Redactor.Apply(ev.Attributes)
+		event.Group(&ev)
 		accepted = append(accepted, ev)
 	}
 
@@ -208,6 +209,10 @@ func convertEvent(pe *observeflowv1.Event) (event.Event, *event.Problem) {
 		Message:   pe.GetMessage(),
 		ErrorType: pe.GetErrorType(),
 		Stack:     convertFrames(pe.GetStack()),
+		// Malformed trace context is dropped rather than rejecting the event:
+		// it only links the event to a trace.
+		TraceID: event.ValidTraceID(pe.GetTraceId()),
+		SpanID:  event.ValidSpanID(pe.GetSpanId()),
 	}
 
 	ts := pe.GetTimestamp()

@@ -15,6 +15,9 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
+	collmetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	colltrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+
 	observeflowv1 "github.com/ObserveFlow/observeflow-proto/observeflow/v1"
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 )
@@ -25,6 +28,9 @@ type Options struct {
 	Logger              *slog.Logger
 	MaxRecvMsgSize      int
 	MaxInFlightRequests int
+	// Slots, when set, is shared with other ingestion paths so they count
+	// against one in-flight limit; otherwise it holds MaxInFlightRequests.
+	Slots chan struct{}
 }
 
 // NewServer builds a grpc.Server with the standard interceptor chain.
@@ -33,7 +39,7 @@ func NewServer(o Options) *grpc.Server {
 		grpc.ChainUnaryInterceptor(
 			recoverPanics(o.Logger),
 			logCalls(o.Logger),
-			limitInFlight(o.MaxInFlightRequests),
+			limitInFlight(o.Slots, o.MaxInFlightRequests),
 			auth.UnaryInterceptor(o.Keys),
 		),
 		grpc.MaxRecvMsgSize(o.MaxRecvMsgSize),
@@ -43,6 +49,13 @@ func NewServer(o Options) *grpc.Server {
 // Register installs the ObserveFlow service on s.
 func Register(s *grpc.Server, svc observeflowv1.ObserveFlowServiceServer) {
 	observeflowv1.RegisterObserveFlowServiceServer(s, svc)
+}
+
+// RegisterOTLP installs OpenTelemetry's trace and metrics services on s.
+// The interceptor chain authenticates them like Notify.
+func RegisterOTLP(s *grpc.Server, traces colltrace.TraceServiceServer, metrics collmetrics.MetricsServiceServer) {
+	colltrace.RegisterTraceServiceServer(s, traces)
+	collmetrics.RegisterMetricsServiceServer(s, metrics)
 }
 
 // RouteHTTP sends gRPC requests to gs and everything else to next.
@@ -86,8 +99,10 @@ func logCalls(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	}
 }
 
-func limitInFlight(n int) grpc.UnaryServerInterceptor {
-	slots := make(chan struct{}, n)
+func limitInFlight(slots chan struct{}, n int) grpc.UnaryServerInterceptor {
+	if slots == nil {
+		slots = make(chan struct{}, n)
+	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		select {
 		case slots <- struct{}{}:

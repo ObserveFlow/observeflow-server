@@ -57,7 +57,7 @@ The file can contain the MongoDB password. Make it readable only by the service,
 
 | Field | Default | Meaning |
 |---|---|---|
-| `environment` | `production` | Environment of the observeflow service itself. `production` refuses `server.insecure`, the `devlog` telemetry storage and the `memory` control plane. |
+| `environment` | `production` | Environment of the observeflow service itself. `production` refuses `server.insecure`, the `memory` and `devlog` telemetry storage and the `memory` control plane. |
 | `server.listen_address` | `:8443` | Address and port to listen on |
 | `server.tls.cert_file`, `server.tls.key_file` | — | PEM certificate (with its chain) and private key. Required unless `server.insecure` is true. |
 | `server.insecure` | `false` | Serve plaintext HTTP/1.1 and HTTP/2 (h2c). Local development only. |
@@ -75,19 +75,23 @@ The file can contain the MongoDB password. Make it readable only by the service,
 | `limits.max_stack_frames` | `256` | Per stack |
 | `limits.max_clock_skew` | `24h` | How far in the future an event's timestamp may be |
 | `limits.processing_timeout` | `10s` | Longest a request may wait for MongoDB |
+| `limits.max_otlp_items_per_request` | `10000` | Spans or metric points in one OTLP export |
 | `rate_limit.events_per_second` | `100` | Per project, on each service instance. `0` turns rate limiting off. |
 | `rate_limit.burst` | `1000` | Events a project may send at once. Must be at least `max_events_per_request`. |
+| `rate_limit.otlp_items_per_second` / `rate_limit.otlp_burst` | `2000` / `20000` | The same limit for spans and metric points, counted separately from events. The burst must be at least `max_otlp_items_per_request`. |
 | `redaction.filters` | password, passwd, secret, token, authorization, cookie, api_key, apikey, credential | An attribute whose key contains any of these (ignoring case) has its value replaced with `[FILTERED]` before it is stored |
 | `api_keys[]` | none | `{id, project, sha256}`. Optional: keys live in the control plane. Keys listed here still work as legacy keys (their events name their own service and environment) unless the control plane holds the same key revoked. See [Moving keys to the control plane](#moving-keys-to-the-control-plane). |
-| `storage.telemetry.type` | `mongodb` | `mongodb`, or `devlog` to only log events (development) |
+| `storage.telemetry.type` | `mongodb` | `mongodb`; for development, `memory` (keeps the latest 100,000 events in process memory, so the dashboard works without MongoDB) or `devlog` (only logs events; the dashboard shows no data) |
 | `storage.telemetry.mongodb.uri` | — | MongoDB connection string |
 | `storage.telemetry.mongodb.database` | `observeflow` | |
 | `storage.telemetry.mongodb.collection` | `events` | Must not be a control plane collection name when both share a database |
+| `storage.telemetry.mongodb.spans_collection` / `.metrics_collection` | `spans` / `metrics` | Where OTLP spans and metric points go, in the same database |
 | `storage.telemetry.mongodb.write_concern` | `majority` | `majority` or a number of nodes. Writes always wait for the journal. |
 | `storage.telemetry.mongodb.connect_timeout` | `10s` | Also bounds how long startup waits for MongoDB |
 | `storage.telemetry.mongodb.max_pool_size` | `100` | Connections per service instance |
 | `storage.telemetry.retention_days.error` / `.warning` / `.info` | `90` / `90` / `14` | How long events are kept |
-| `storage.control` | the telemetry MongoDB | The control plane: users, organizations, projects, services and API keys. Always used. Left out, it uses the telemetry MongoDB and database, or `memory` when telemetry is `devlog`. |
+| `storage.telemetry.retention_days.spans` / `.metrics` | `7` / `30` | How long spans and metric points are kept |
+| `storage.control` | the telemetry MongoDB | The control plane: users, organizations, projects, services and API keys. Always used. Left out, it uses the telemetry MongoDB and database, or `memory` when telemetry is `memory` or `devlog`. |
 | `storage.control.type` | `mongodb` | `mongodb`, or `memory` to keep it in process memory (development; lost on restart) |
 | `storage.control.mongodb.uri` | the telemetry URI | Must be a **replica set**: the control plane needs transactions. When it equals the telemetry URI, both stores share one connection pool, sized by the telemetry settings. |
 | `storage.control.mongodb.database` | the telemetry database | Sharing it with telemetry is fine |
@@ -102,6 +106,8 @@ The file can contain the MongoDB password. Make it readable only by the service,
 | `management.trusted_proxies[]` | none | IPs or CIDRs whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed, for rate limits and the audit log |
 | `mail.smtp` | none | Outgoing email: `{host, port, username, password, from, insecure_tls}`. Without it, emails (with their links) go to the log, and the dashboard shows invitation links for admins to share. Public sign-up needs it. `insecure_tls` skips STARTTLS and is refused in production. |
 | `auth.audit_retention_days` | `365` | How long audit log entries are kept |
+| `alerts.evaluate` | `true` | Run the background alert evaluator, which opens and resolves incidents and sends notifications. Needs the control plane. |
+| `alerts.interval` | `1m` | Time between evaluation rounds; at least `10s` |
 | `log.level` | `info` | `debug`, `info`, `warn` or `error` |
 
 Validate a file before deploying it:
@@ -123,7 +129,10 @@ When a control plane is configured (always, unless you remove it), the service a
 - **Dashboard:** set `management.ui_dir` to serve the UI from the same origin, with no proxy needed. Assets under `/assets/` are cached for a year; other paths fall back to `index.html`.
 - **Sign-in sessions:** HTTP-only cookies (`__Host-of_session` with TLS). Sign-in is rate limited to 10 attempts a minute per IP and 5 per email.
 - **Without SMTP:** verification and reset links are written to the log, and creating an invitation returns its link to the admin.
-- **Telemetry views** (logs, errors, traces, metrics, overview) answer `501` for now: events are stored, but not queried yet.
+- **Telemetry views:** logs, errors (grouped into issues by fingerprint), traces, metrics, the overview, usage and alert history are read from telemetry storage. Request rate, error rate and latency come from traces (server and consumer spans, and root spans). See [Traces and metrics](#traces-and-metrics) and [telemetry_query_plan.md](telemetry_query_plan.md).
+- **Grouping old events:** at startup the MongoDB store groups error events stored before grouping existed, in the background. It logs how many it grouped.
+- **Test notifications:** `POST …/destinations/{id}/test` delivers to webhook, Slack and PagerDuty destinations over HTTPS, and to email destinations when SMTP is configured.
+- **Alerting:** see [Alerts](#alerts).
 - **Logging:** each request is logged at `debug` with its request ID, user and IP. 5xx responses are logged at `error`, except 501.
 
 ## Moving keys to the control plane
@@ -172,6 +181,40 @@ Point `server.tls` at a PEM certificate and private key. The certificate must be
 - **Protocols:** TLS 1.2 and newer, with HTTP/2 negotiated automatically, which gRPC needs.
 - **Renewing:** replace the files and restart.
 - **Service user:** needs read access to both files.
+
+## Traces and metrics
+
+Traces and metrics arrive in OpenTelemetry's protocol (OTLP), so any OpenTelemetry SDK, instrumentation library or Collector can send them:
+
+- **OTLP/gRPC** on the service's port: `opentelemetry.proto.collector.trace.v1.TraceService` and `…metrics.v1.MetricsService`.
+- **OTLP/HTTP** on the same port: `POST /v1/traces` and `POST /v1/metrics`, as `application/x-protobuf` or `application/json`, optionally gzip-compressed.
+- **Authentication:** an API key from the control plane, as `Authorization: Bearer <key>` (the `OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<key>` setting). The key decides the project, service and environment, as for events. Keys from the configuration file are refused (403/PermissionDenied): rotate them into a service first.
+- **Exports are partially accepted:** invalid spans or points (bad IDs, timestamps too far in the future) are rejected individually and counted in the response's `partial_success`.
+- **Go:** `github.com/ObserveFlow/observeflow-go/observeflowotel` sets the OpenTelemetry SDK up with the same configuration as the ObserveFlow SDK. `observeflow.Error(err, ctx)` links an error to the span in `ctx`.
+
+How the data is used:
+
+- **Requests** are server and consumer spans, plus root spans of any kind. They give request rate, error rate (spans with status ERROR), latency percentiles, service health and the overview's request figures.
+- **CPU** comes from `process.cpu.utilization` or `process.cpu.time`. **Memory** comes from `process.memory.usage`, `go.memory.used`, `process.runtime.go.mem.heap_alloc` or `jvm.memory.used`, whichever arrives first. Other metrics, except runtime metrics (`go.*`, `process.*`, `jvm.*`, `system.*`), show as custom metrics: counters as the increase per interval, gauges as the average, histograms as the mean.
+- **Cumulative counters and histograms** are turned into increases at ingest, by remembering each series' last value in memory. After a restart, the first point of a long-running series only sets the baseline. With several ObserveFlow instances, keep each exporter on one instance (gRPC connections do this), or have exporters send deltas (`observeflowotel` does).
+- **MongoDB 7.0 or newer** is needed for latency percentiles (`$percentile`).
+
+## Alerts
+
+With `alerts.evaluate` on (the default), a background evaluator checks every enabled alert rule once per `alerts.interval`:
+
+- **Firing:** when a rule's condition holds, it opens an **incident** and notifies the rule's destinations ("[FIRING] rule name", with the value, the project and a link to the dashboard's alerts page when `management.public_url` is set).
+- **Resolving:** when the condition clears, the incident is resolved and the destinations get "[RESOLVED] rule name". A rule fires again only after resolving, so it never repeats notifications while it stays firing.
+- **Conditions:**
+  - `error_rate` and `latency` look at request spans in the last window of the rule's length.
+  - `availability` fires after `threshold` minutes without events, once the scope has reported before.
+  - `critical_error` fires on an unhandled error from an issue first seen in the last 24 hours, and resolves after a quiet window.
+- **Delivery:** failed deliveries are retried each round, for up to 10 rounds; each incident keeps its attempts and last error. A destination deleted meanwhile is skipped.
+- **Changed rules:** a rule disabled or deleted while firing has its incident closed without a notification.
+- **History and state:** alert history and the overview's recent alerts list these incidents, and a rule's `state` is `firing` while it has an open one. With `alerts.evaluate` off, history is computed from telemetry when asked for, and no notifications are sent.
+- **Several instances:** only the instance holding the `alert-evaluator` lease (in the control plane's `leases` collection) evaluates. If it stops, another takes over within three intervals.
+
+Incidents are stored in the control plane's `alert_incidents` collection (schema version 3) and deleted with their project.
 
 ## MongoDB
 

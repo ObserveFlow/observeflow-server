@@ -45,6 +45,7 @@ type Config struct {
 	Auth        Auth       `json:"auth"`
 	Management  Management `json:"management"`
 	Mail        Mail       `json:"mail"`
+	Alerts      Alerts     `json:"alerts"`
 	Log         Log        `json:"log"`
 
 	// Warnings lists deprecated settings found by Parse. They still work.
@@ -80,6 +81,9 @@ type Limits struct {
 	MaxStackFrames        int      `json:"max_stack_frames"`
 	MaxClockSkew          Duration `json:"max_clock_skew"`
 	ProcessingTimeout     Duration `json:"processing_timeout"`
+	// MaxOTLPItemsPerRequest bounds the spans or metric points in one OTLP
+	// export.
+	MaxOTLPItemsPerRequest int `json:"max_otlp_items_per_request"`
 }
 
 // RateLimit applies to each project separately, on each service instance.
@@ -87,6 +91,10 @@ type RateLimit struct {
 	// EventsPerSecond of 0 turns rate limiting off.
 	EventsPerSecond float64 `json:"events_per_second"`
 	Burst           int     `json:"burst"`
+	// OTLPItemsPerSecond limits spans and metric points received over
+	// OTLP, separately from events; 0 turns it off.
+	OTLPItemsPerSecond float64 `json:"otlp_items_per_second"`
+	OTLPBurst          int     `json:"otlp_burst"`
 }
 
 type Redaction struct {
@@ -124,7 +132,8 @@ type Storage struct {
 }
 
 type TelemetryStorage struct {
-	// Type is "mongodb", or "devlog" to only log events during development.
+	// Type is "mongodb"; during development it may also be "memory", which
+	// keeps recent events in process memory, or "devlog", which only logs them.
 	Type          string        `json:"type"`
 	MongoDB       MongoDB       `json:"mongodb"`
 	RetentionDays RetentionDays `json:"retention_days"`
@@ -217,13 +226,30 @@ type MongoDB struct {
 	WriteConcern   string   `json:"write_concern"`
 	ConnectTimeout Duration `json:"connect_timeout"`
 	MaxPoolSize    uint64   `json:"max_pool_size"`
+	// SpansCollection and MetricsCollection hold OTLP spans and metric
+	// points, in the same database.
+	SpansCollection   string `json:"spans_collection"`
+	MetricsCollection string `json:"metrics_collection"`
 }
 
-// RetentionDays is how long events of each severity are kept.
+// Alerts configures the background alert evaluator, which opens and
+// resolves incidents for alert rules and sends their notifications.
+type Alerts struct {
+	// Evaluate turns the evaluator on. With several service instances, one
+	// at a time evaluates, chosen through the control plane.
+	Evaluate bool `json:"evaluate"`
+	// Interval is the time between evaluation rounds.
+	Interval Duration `json:"interval"`
+}
+
+// RetentionDays is how long events of each severity, spans and metric
+// points are kept.
 type RetentionDays struct {
 	Error   int `json:"error"`
 	Warning int `json:"warning"`
 	Info    int `json:"info"`
+	Spans   int `json:"spans"`
+	Metrics int `json:"metrics"`
 }
 
 // Auth configures sign-in sessions and API key handling.
@@ -294,17 +320,18 @@ func Default() Config {
 			ShutdownTimeout:   Duration(30 * time.Second),
 		},
 		Limits: Limits{
-			MaxRequestBytes:       1 << 20,
-			MaxEventsPerRequest:   100,
-			MaxInFlightRequests:   256,
-			MaxAttributes:         100,
-			MaxAttributeKeyLength: 128,
-			MaxCauses:             32,
-			MaxStackFrames:        256,
-			MaxClockSkew:          Duration(24 * time.Hour),
-			ProcessingTimeout:     Duration(10 * time.Second),
+			MaxRequestBytes:        1 << 20,
+			MaxEventsPerRequest:    100,
+			MaxInFlightRequests:    256,
+			MaxAttributes:          100,
+			MaxAttributeKeyLength:  128,
+			MaxCauses:              32,
+			MaxStackFrames:         256,
+			MaxClockSkew:           Duration(24 * time.Hour),
+			ProcessingTimeout:      Duration(10 * time.Second),
+			MaxOTLPItemsPerRequest: 10_000,
 		},
-		RateLimit: RateLimit{EventsPerSecond: 100, Burst: 1000},
+		RateLimit: RateLimit{EventsPerSecond: 100, Burst: 1000, OTLPItemsPerSecond: 2000, OTLPBurst: 20_000},
 		Redaction: Redaction{Filters: []string{
 			"password", "passwd", "secret", "token", "authorization",
 			"cookie", "api_key", "apikey", "credential",
@@ -313,13 +340,15 @@ func Default() Config {
 			Telemetry: TelemetryStorage{
 				Type: StorageMongoDB,
 				MongoDB: MongoDB{
-					Database:       "observeflow",
-					Collection:     "events",
-					WriteConcern:   "majority",
-					ConnectTimeout: Duration(10 * time.Second),
-					MaxPoolSize:    100,
+					Database:          "observeflow",
+					Collection:        "events",
+					WriteConcern:      "majority",
+					ConnectTimeout:    Duration(10 * time.Second),
+					MaxPoolSize:       100,
+					SpansCollection:   "spans",
+					MetricsCollection: "metrics",
 				},
-				RetentionDays: RetentionDays{Error: 90, Warning: 90, Info: 14},
+				RetentionDays: RetentionDays{Error: 90, Warning: 90, Info: 14, Spans: 7, Metrics: 30},
 			},
 		},
 		Auth: Auth{
@@ -328,7 +357,8 @@ func Default() Config {
 			SessionAbsoluteTimeout: Duration(30 * 24 * time.Hour),
 			AuditRetentionDays:     365,
 		},
-		Log: Log{Level: "info"},
+		Alerts: Alerts{Evaluate: true, Interval: Duration(time.Minute)},
+		Log:    Log{Level: "info"},
 	}
 }
 
@@ -392,7 +422,7 @@ func (c *Config) resolve() {
 	t := c.Storage.Telemetry
 	if c.Storage.Control == nil {
 		ctl := DefaultControlStorage()
-		if t.Type == StorageDevLog {
+		if t.Type == StorageDevLog || t.Type == StorageMemory {
 			ctl.Type = StorageMemory
 		}
 		c.Storage.Control = &ctl
@@ -467,6 +497,10 @@ func (c *Config) Validate() error {
 	check(s.IdleTimeout > 0, "server.idle_timeout must be positive")
 	check(s.ShutdownTimeout > 0, "server.shutdown_timeout must be positive")
 
+	if c.Alerts.Evaluate {
+		check(c.Alerts.Interval >= Duration(10*time.Second), "alerts.interval must be at least 10s")
+	}
+
 	l := c.Limits
 	check(l.MaxRequestBytes > 0, "limits.max_request_bytes must be positive")
 	check(l.MaxEventsPerRequest > 0, "limits.max_events_per_request must be positive")
@@ -477,6 +511,7 @@ func (c *Config) Validate() error {
 	check(l.MaxStackFrames > 0, "limits.max_stack_frames must be positive")
 	check(l.MaxClockSkew > 0, "limits.max_clock_skew must be positive")
 	check(l.ProcessingTimeout > 0, "limits.processing_timeout must be positive")
+	check(l.MaxOTLPItemsPerRequest > 0, "limits.max_otlp_items_per_request must be positive")
 
 	r := c.RateLimit
 	check(r.EventsPerSecond >= 0, "rate_limit.events_per_second cannot be negative")
@@ -484,6 +519,12 @@ func (c *Config) Validate() error {
 		check(r.Burst >= l.MaxEventsPerRequest,
 			"rate_limit.burst (%d) must be at least limits.max_events_per_request (%d), or full requests would always be refused",
 			r.Burst, l.MaxEventsPerRequest)
+	}
+	check(r.OTLPItemsPerSecond >= 0, "rate_limit.otlp_items_per_second cannot be negative")
+	if r.OTLPItemsPerSecond > 0 {
+		check(r.OTLPBurst >= l.MaxOTLPItemsPerRequest,
+			"rate_limit.otlp_burst (%d) must be at least limits.max_otlp_items_per_request (%d), or full exports would always be refused",
+			r.OTLPBurst, l.MaxOTLPItemsPerRequest)
 	}
 
 	for i, f := range c.Redaction.Filters {
@@ -510,16 +551,20 @@ func (c *Config) Validate() error {
 		check(m.URI != "", "storage.telemetry.mongodb.uri is required")
 		check(m.Database != "", "storage.telemetry.mongodb.database is required")
 		check(m.Collection != "", "storage.telemetry.mongodb.collection is required")
+		check(m.SpansCollection != "" && m.MetricsCollection != "", "storage.telemetry.mongodb.spans_collection and metrics_collection are required")
+		check(m.Collection != m.SpansCollection && m.Collection != m.MetricsCollection && m.SpansCollection != m.MetricsCollection,
+			"storage.telemetry.mongodb.collection, spans_collection and metrics_collection must be different")
 		check(validWriteConcern(m.WriteConcern), `storage.telemetry.mongodb.write_concern must be "majority" or a positive number`)
 		check(m.ConnectTimeout > 0, "storage.telemetry.mongodb.connect_timeout must be positive")
 		check(m.MaxPoolSize > 0, "storage.telemetry.mongodb.max_pool_size must be positive")
-	case StorageDevLog:
-		check(!production, "storage.telemetry.type %q is not allowed when environment is %q", StorageDevLog, Production)
+	case StorageDevLog, StorageMemory:
+		check(!production, "storage.telemetry.type %q is not allowed when environment is %q", t.Type, Production)
 	default:
-		errs = append(errs, fmt.Errorf("storage.telemetry.type must be %q or %q", StorageMongoDB, StorageDevLog))
+		errs = append(errs, fmt.Errorf("storage.telemetry.type must be %q, %q or %q", StorageMongoDB, StorageMemory, StorageDevLog))
 	}
 	rd := t.RetentionDays
-	check(rd.Error > 0 && rd.Warning > 0 && rd.Info > 0, "storage.telemetry.retention_days must be positive for error, warning and info")
+	check(rd.Error > 0 && rd.Warning > 0 && rd.Info > 0 && rd.Spans > 0 && rd.Metrics > 0,
+		"storage.telemetry.retention_days must be positive for error, warning, info, spans and metrics")
 
 	if ctl := c.Storage.Control; ctl != nil {
 		switch ctl.Type {

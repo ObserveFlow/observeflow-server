@@ -67,6 +67,17 @@ type Event struct {
 	Causes     []Cause
 	// Attributes are sorted by key. Values are string, int64, float64 or bool.
 	Attributes []Attribute
+
+	// TraceID and SpanID are the OpenTelemetry trace context the event was
+	// reported in, as lowercase hex (32 and 16 characters); empty if none.
+	TraceID string
+	SpanID  string
+
+	// Fingerprint groups error events into issues; it is empty for events
+	// that are not errors. Culprit is the frame the error is blamed on.
+	// Both are set by Group.
+	Fingerprint string
+	Culprit     string
 }
 
 type Frame struct {

@@ -33,7 +33,14 @@ type state struct {
 	rules        map[control.ID]control.AlertRule
 	destinations map[control.ID]control.Destination
 	issueStates  map[string]control.IssueState
+	incidents    map[control.ID]control.AlertIncident
+	leases       map[string]lease
 	audit        map[control.ID]control.AuditEntry
+}
+
+type lease struct {
+	holder  string
+	expires time.Time
 }
 
 func newState() *state {
@@ -51,6 +58,8 @@ func newState() *state {
 		rules:        map[control.ID]control.AlertRule{},
 		destinations: map[control.ID]control.Destination{},
 		issueStates:  map[string]control.IssueState{},
+		incidents:    map[control.ID]control.AlertIncident{},
+		leases:       map[string]lease{},
 		audit:        map[control.ID]control.AuditEntry{},
 	}
 }
@@ -73,6 +82,8 @@ func (s *state) clone() *state {
 		rules:        maps.Clone(s.rules),
 		destinations: maps.Clone(s.destinations),
 		issueStates:  maps.Clone(s.issueStates),
+		incidents:    maps.Clone(s.incidents),
+		leases:       maps.Clone(s.leases),
 		audit:        maps.Clone(s.audit),
 	}
 }
@@ -157,6 +168,8 @@ func (s *Store) APIKeys() control.APIKeys               { return apiKeys{s} }
 func (s *Store) AlertRules() control.AlertRules         { return alertRules{s} }
 func (s *Store) Destinations() control.Destinations     { return destinations{s} }
 func (s *Store) IssueStates() control.IssueStates       { return issueStates{s} }
+func (s *Store) AlertIncidents() control.AlertIncidents { return alertIncidents{s} }
+func (s *Store) Leases() control.Leases                 { return leases{s} }
 func (s *Store) Audit() control.AuditLog                { return auditLog{s} }
 
 // ---------------------------------------------------------------- helpers
@@ -220,6 +233,11 @@ func (st *state) deleteProject(id control.ID) {
 	for k, is := range st.issueStates {
 		if is.ProjectID == id {
 			delete(st.issueStates, k)
+		}
+	}
+	for k, inc := range st.incidents {
+		if inc.ProjectID == id {
+			delete(st.incidents, k)
 		}
 	}
 }
@@ -1204,6 +1222,17 @@ func (r alertRules) ListByProject(_ context.Context, orgID, projectID control.ID
 	return out, err
 }
 
+func (r alertRules) ListEnabled(_ context.Context) ([]control.AlertRule, error) {
+	var out []control.AlertRule
+	err := r.s.do(func(st *state) error {
+		for _, rule := range sorted(st.rules, func(x control.AlertRule) bool { return x.Enabled }, func(x control.AlertRule) control.ID { return x.ID }) {
+			out = append(out, cloneRule(rule))
+		}
+		return nil
+	})
+	return out, err
+}
+
 func (r alertRules) Update(_ context.Context, rule control.AlertRule) (control.AlertRule, error) {
 	var out control.AlertRule
 	err := r.s.do(func(st *state) error {
@@ -1367,4 +1396,98 @@ func (r auditLog) List(_ context.Context, orgID, before control.ID, limit int) (
 		return nil
 	})
 	return out, err
+}
+
+// ---------------------------------------------------------------- alert incidents
+
+type alertIncidents struct{ s *Store }
+
+func cloneIncident(i control.AlertIncident) control.AlertIncident {
+	i.Pending = slices.Clone(i.Pending)
+	return i
+}
+
+func (r alertIncidents) Create(_ context.Context, inc control.AlertIncident) error {
+	if inc.ID == "" || inc.RuleID == "" {
+		return control.ErrInvalid
+	}
+	inc = cloneIncident(inc)
+	return r.s.do(func(st *state) error {
+		if _, err := get(st.projects, inc.ProjectID, inc.OrgID, projectOrg); err != nil {
+			return err
+		}
+		if _, ok := st.incidents[inc.ID]; ok {
+			return control.Conflict("id")
+		}
+		if inc.Open() {
+			for _, other := range st.incidents {
+				if other.RuleID == inc.RuleID && other.Open() {
+					return control.Conflict("rule_id")
+				}
+			}
+		}
+		st.incidents[inc.ID] = inc
+		return nil
+	})
+}
+
+func (r alertIncidents) Update(_ context.Context, inc control.AlertIncident) error {
+	return r.s.do(func(st *state) error {
+		old, err := get(st.incidents, inc.ID, inc.OrgID, func(x control.AlertIncident) control.ID { return x.OrgID })
+		if err != nil {
+			return err
+		}
+		old.Value, old.ResolvedAt, old.Pending = inc.Value, inc.ResolvedAt, slices.Clone(inc.Pending)
+		old.Attempts, old.LastError, old.UpdatedAt = inc.Attempts, inc.LastError, inc.UpdatedAt
+		st.incidents[inc.ID] = old
+		return nil
+	})
+}
+
+func (r alertIncidents) Active(_ context.Context) ([]control.AlertIncident, error) {
+	var out []control.AlertIncident
+	err := r.s.do(func(st *state) error {
+		for _, inc := range sorted(st.incidents, func(x control.AlertIncident) bool { return x.Open() || len(x.Pending) > 0 }, func(x control.AlertIncident) control.ID { return x.ID }) {
+			out = append(out, cloneIncident(inc))
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (r alertIncidents) ListByProject(_ context.Context, orgID, projectID control.ID, from, to time.Time, limit int) ([]control.AlertIncident, error) {
+	var out []control.AlertIncident
+	err := r.s.do(func(st *state) error {
+		for _, inc := range st.incidents {
+			if inc.OrgID != orgID || inc.ProjectID != projectID || !inc.TriggeredAt.Before(to) || (!inc.Open() && inc.ResolvedAt.Before(from)) {
+				continue
+			}
+			out = append(out, cloneIncident(inc))
+		}
+		return nil
+	})
+	slices.SortFunc(out, func(a, b control.AlertIncident) int {
+		if c := b.TriggeredAt.Compare(a.TriggeredAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
+	})
+	return out[:min(len(out), limit)], err
+}
+
+// ---------------------------------------------------------------- leases
+
+type leases struct{ s *Store }
+
+func (r leases) Acquire(_ context.Context, name, holder string, ttl time.Duration, now time.Time) (bool, error) {
+	ok := false
+	err := r.s.do(func(st *state) error {
+		if l, held := st.leases[name]; held && l.holder != holder && now.Before(l.expires) {
+			return nil
+		}
+		st.leases[name] = lease{holder: holder, expires: now.Add(ttl)}
+		ok = true
+		return nil
+	})
+	return ok, err
 }

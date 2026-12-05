@@ -18,15 +18,26 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/event"
 	"github.com/ObserveFlow/observeflow-server/internal/ingest"
 	"github.com/ObserveFlow/observeflow-server/internal/processor/devlog"
+	telemetrymemory "github.com/ObserveFlow/observeflow-server/internal/processor/memory"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control/memory"
 	controlmongo "github.com/ObserveFlow/observeflow-server/internal/storage/control/mongodb"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/mongostore"
+	"github.com/ObserveFlow/observeflow-server/internal/telemetry"
 )
 
-// Telemetry stores events.
+// memoryTelemetryLimit is how many events the memory telemetry type keeps.
+const memoryTelemetryLimit = 100_000
+
+// Telemetry stores events, spans and metric points and answers queries
+// over them.
 type Telemetry interface {
 	ingest.Processor
+	telemetry.Reader
+	telemetry.SpanWriter
+	telemetry.SpanReader
+	telemetry.MetricWriter
+	telemetry.MetricReader
 	Ready(ctx context.Context) error
 	Close(ctx context.Context) error
 }
@@ -62,8 +73,12 @@ func Open(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts Opt
 
 	share := ctl != nil && ctl.Type == config.StorageMongoDB && t.Type == config.StorageMongoDB && ctl.MongoDB.URI == t.MongoDB.URI
 	if share {
-		if ctl.MongoDB.Database == t.MongoDB.Database && slices.Contains(controlmongo.Collections(), t.MongoDB.Collection) {
-			return nil, fmt.Errorf("storage.telemetry.mongodb.collection %q is a control plane collection in the same database; choose another name", t.MongoDB.Collection)
+		if ctl.MongoDB.Database == t.MongoDB.Database {
+			for _, c := range []string{t.MongoDB.Collection, t.MongoDB.SpansCollection, t.MongoDB.MetricsCollection} {
+				if slices.Contains(controlmongo.Collections(), c) {
+					return nil, fmt.Errorf("telemetry collection %q is a control plane collection in the same database; choose another name", c)
+				}
+			}
 		}
 		m := t.MongoDB
 		s.shared, err = mongo.Connect(options.Client().
@@ -102,15 +117,24 @@ func openTelemetry(ctx context.Context, t config.TelemetryStorage, shared *mongo
 		logger.Warn("telemetry storage type is devlog: events are written to the log and not stored")
 		return devlog.New(logger), nil
 	}
+	if t.Type == config.StorageMemory {
+		logger.Warn("telemetry storage type is memory: events are lost when the service stops", "max_events", memoryTelemetryLimit)
+		return telemetrymemory.NewBounded(memoryTelemetryLimit), nil
+	}
 	m := t.MongoDB
 	days := t.RetentionDays
 	opts := mongostore.Options{
-		URI:            m.URI,
-		Database:       m.Database,
-		Collection:     m.Collection,
-		WriteConcern:   m.WriteConcern,
-		ConnectTimeout: m.ConnectTimeout.Std(),
-		MaxPoolSize:    m.MaxPoolSize,
+		URI:              m.URI,
+		Database:         m.Database,
+		Collection:       m.Collection,
+		WriteConcern:     m.WriteConcern,
+		ConnectTimeout:   m.ConnectTimeout.Std(),
+		MaxPoolSize:      m.MaxPoolSize,
+		Logger:           logger,
+		SpanCollection:   m.SpansCollection,
+		MetricCollection: m.MetricsCollection,
+		SpanRetention:    time.Duration(days.Spans) * 24 * time.Hour,
+		MetricRetention:  time.Duration(days.Metrics) * 24 * time.Hour,
 		Retention: map[event.Severity]time.Duration{
 			event.SeverityError:   time.Duration(days.Error) * 24 * time.Hour,
 			event.SeverityWarning: time.Duration(days.Warning) * 24 * time.Hour,

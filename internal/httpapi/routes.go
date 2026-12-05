@@ -228,10 +228,10 @@ func (s *Server) mount(g *gin.RouterGroup) {
 				destinations.GET("", route{auth: session, role: viewer, summary: "Notification destinations (targets masked)", resp: List[Destination]{}}, s.handleListDestinations)
 				destinations.POST("", route{auth: session, role: admin, summary: "Add a notification destination", req: destinationRequest{}, resp: Destination{}, status: http.StatusCreated}, s.handleCreateDestination)
 				destinations.DELETE("/{id}", route{auth: session, role: admin, summary: "Remove a notification destination"}, s.handleDeleteDestination)
-				destinations.POST("/{id}/test", route{auth: session, role: member, summary: "Send a test notification (not available yet: 501)"}, s.handleTestDestination)
+				destinations.POST("/{id}/test", route{auth: session, role: member, summary: "Send a test notification to a destination"}, s.handleTestDestination)
 			}
 
-			org.GET("/usage", route{auth: session, role: viewer, summary: "Ingestion usage (telemetry query API, not available yet: 501)"}, s.handleOrgUsage)
+			org.GET("/usage", route{auth: session, role: viewer, summary: "Events ingested per UTC day (?days=1..31, default 14)", resp: UsageResponse{}}, s.handleOrgUsage)
 
 			projects := org.Group("/projects")
 			{
@@ -263,6 +263,7 @@ func (s *Server) mount(g *gin.RouterGroup) {
 							}
 
 							service.POST("/api-keys", route{auth: session, role: admin, summary: "Create an ingestion key (the secret is returned only here)", req: keyRequest{}, resp: CreatedAPIKey{}, status: http.StatusCreated}, s.handleCreateKey)
+							service.POST("/test-event", route{auth: session, role: member, summary: "Store a test log line and error from the service, as its SDK would", req: testEventRequest{}, resp: TestEventResult{}}, s.handleTestEvent)
 						}
 					}
 
@@ -287,19 +288,29 @@ func (s *Server) mount(g *gin.RouterGroup) {
 						issues.PUT("/{fingerprint}", route{auth: session, role: member, summary: "Set an issue's status and assignee", req: issueRequest{}, resp: IssueState{}}, s.handleSetIssueState)
 					}
 
-					// Telemetry queries share this API's prefix and access rules; their
-					// design comes separately (docs/management_api.md §1).
-					for _, p := range []string{
-						"/overview",
-						"/logs", "/logs/histogram",
-						"/errors", "/errors/{issue}", "/errors/{issue}/events",
-						"/events/{event}",
-						"/traces", "/traces/{trace}",
-						"/metrics",
-						"/alerts/history",
-					} {
-						project.GET(p, route{auth: session, role: viewer, summary: "Telemetry query (not available yet: 501)"}, s.handleTelemetryNotYet)
+					// Telemetry queries take from and to (epoch ms; default: the
+					// last 24 hours), and service_id and environment filters,
+					// comma-separated or repeated.
+					project.GET("/overview", route{auth: session, role: viewer, summary: "Project overview (?environment=&service_id=)", resp: OverviewResponse{}}, s.handleOverview)
+					logs := project.Group("/logs")
+					{
+						logs.GET("", route{auth: session, role: viewer, summary: "Log lines, newest first (?severity=&q=&trace_id=&span_id=&cursor=&limit=)", resp: Page[LogEntry]{}}, s.handleLogs)
+						logs.GET("/histogram", route{auth: session, role: viewer, summary: "Log lines per time bucket and severity (?severity=)", resp: LogHistogram{}}, s.handleLogHistogram)
 					}
+					errs := project.Group("/errors")
+					{
+						errs.GET("", route{auth: session, role: viewer, summary: "Issues seen in the range (?status=&q=&sort=last_seen|first_seen|count&cursor=&limit=)", resp: Page[Issue]{}}, s.handleIssues)
+						errs.GET("/{issue}", route{auth: session, role: viewer, summary: "An issue; count and trend cover the range", resp: Issue{}}, s.handleIssue)
+						errs.GET("/{issue}/events", route{auth: session, role: viewer, summary: "An issue's occurrences, newest first (?environment=&cursor=&limit=; default range: 7 days)", resp: Page[ErrorEvent]{}}, s.handleIssueEvents)
+					}
+					project.GET("/events/{event}", route{auth: session, role: viewer, summary: "One event", resp: ErrorEvent{}}, s.handleEvent)
+					traces := project.Group("/traces")
+					{
+						traces.GET("", route{auth: session, role: viewer, summary: "Traces with a span starting in the range, newest first (?status=ok|error&min_duration=<ms>&q=&cursor=&limit=)", resp: Page[TraceSummary]{}}, s.handleTraces)
+						traces.GET("/{trace}", route{auth: session, role: viewer, summary: "A trace's spans and the errors reported in it", resp: Trace{}}, s.handleTrace)
+					}
+					project.GET("/metrics", route{auth: session, role: viewer, summary: "Request rate, error rate and latency from traces; CPU, memory and custom metrics from OTLP metrics", resp: MetricsResponse{}}, s.handleMetrics)
+					project.GET("/alerts/history", route{auth: session, role: viewer, summary: "When alert rules fired, newest first", resp: []AlertEvent{}}, s.handleAlertHistory)
 				}
 			}
 		}
@@ -562,13 +573,6 @@ func (s *Server) handleTestDestination(c *call) (any, error) {
 	return nil, s.svc.TestDestination(c.gin.Request.Context(), c.actor, c.param("org"), c.param("id"))
 }
 
-func (s *Server) handleOrgUsage(c *call) (any, error) {
-	if err := s.svc.RequireMember(c.gin.Request.Context(), c.actor, c.param("org"), viewer); err != nil {
-		return nil, err
-	}
-	return nil, &manage.Error{Kind: manage.KindNotImplemented, Code: "not_implemented", Message: "telemetry queries are not available on this server yet"}
-}
-
 func (s *Server) handleListProjects(c *call) (any, error) {
 	l, err := s.svc.ListProjects(c.gin.Request.Context(), c.actor, c.param("org"))
 	return mapList(l, projectView), err
@@ -686,8 +690,16 @@ func (s *Server) handleRotateKey(c *call) (any, error) {
 }
 
 func (s *Server) handleListRules(c *call) (any, error) {
-	l, err := s.svc.ListRules(c.gin.Request.Context(), c.actor, c.param("org"), c.param("project"))
-	return mapList(l, ruleView), err
+	ctx := c.gin.Request.Context()
+	l, err := s.svc.ListRules(ctx, c.actor, c.param("org"), c.param("project"))
+	if err != nil {
+		return nil, err
+	}
+	firing, err := s.svc.FiringRules(ctx, c.actor, c.param("org"), c.param("project"))
+	if err != nil {
+		return nil, err
+	}
+	return mapList(l, func(r control.AlertRule) AlertRule { return ruleView(r, firing[r.ID]) }), nil
 }
 
 func (s *Server) handleCreateRule(c *call) (any, error) {
@@ -698,7 +710,7 @@ func (s *Server) handleCreateRule(c *call) (any, error) {
 	ri := manage.RuleInput{Enabled: true}
 	in.apply(&ri)
 	r, err := s.svc.CreateRule(c.gin.Request.Context(), c.actor, c.param("org"), c.param("project"), ri)
-	return ruleView(r), err
+	return ruleView(r, false), err
 }
 
 func (s *Server) handleUpdateRule(c *call) (any, error) {
@@ -706,8 +718,13 @@ func (s *Server) handleUpdateRule(c *call) (any, error) {
 	if err := c.decode(&in); err != nil {
 		return nil, err
 	}
-	r, err := s.svc.UpdateRule(c.gin.Request.Context(), c.actor, c.param("org"), c.param("project"), c.param("rule"), in.apply)
-	return ruleView(r), err
+	ctx := c.gin.Request.Context()
+	r, err := s.svc.UpdateRule(ctx, c.actor, c.param("org"), c.param("project"), c.param("rule"), in.apply)
+	if err != nil {
+		return nil, err
+	}
+	firing, err := s.svc.FiringRules(ctx, c.actor, c.param("org"), c.param("project"))
+	return ruleView(r, firing[r.ID]), err
 }
 
 func (s *Server) handleDeleteRule(c *call) (any, error) {
@@ -736,13 +753,6 @@ func (s *Server) handleSetIssueState(c *call) (any, error) {
 	}
 	st, err := s.svc.SetIssueState(c.gin.Request.Context(), c.actor, c.param("org"), c.param("project"), c.param("fingerprint"), control.IssueStatus(in.Status), assignee)
 	return issueView(st), err
-}
-
-func (s *Server) handleTelemetryNotYet(c *call) (any, error) {
-	if err := s.svc.RequireProject(c.gin.Request.Context(), c.actor, c.param("org"), c.param("project")); err != nil {
-		return nil, err
-	}
-	return nil, &manage.Error{Kind: manage.KindNotImplemented, Code: "not_implemented", Message: "telemetry queries are not available on this server yet"}
 }
 
 func (s *Server) handleOpenAPI(c *call) (any, error) {

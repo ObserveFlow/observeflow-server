@@ -228,15 +228,14 @@ type Service struct {
 	Integration    Integration   `json:"integration"`
 	Environments   []Environment `json:"environments"`
 	CreatedAt      time.Time     `json:"created_at"`
-	// LastSeenAt comes from telemetry, which the management API does not
-	// read; it is null until the telemetry query API fills it in.
+	// LastSeenAt is when the service last sent an event; null if never.
 	LastSeenAt *time.Time `json:"last_seen_at"`
 }
 
 func serviceView(s manage.ServiceInfo) Service {
 	return Service{ID: s.ID, OrganizationID: s.OrgID, ProjectID: s.ProjectID, Name: s.Name, Slug: s.Name, Description: s.Description,
 		Integration:  Integration{Language: s.Integration.Language, Framework: s.Integration.Framework, SDKName: s.Integration.SDKName, SDKVersion: s.Integration.SDKVersion},
-		Environments: mapList(s.Environments, envView).Items, CreatedAt: s.CreatedAt}
+		Environments: mapList(s.Environments, envView).Items, CreatedAt: s.CreatedAt, LastSeenAt: tp(s.LastSeen)}
 }
 
 type APIKey struct {
@@ -286,18 +285,22 @@ type AlertRule struct {
 	Severity       string   `json:"severity"`
 	DestinationIDs []string `json:"destination_ids"`
 	Enabled        bool     `json:"enabled"`
-	// State is "ok" until alert evaluation exists.
+	// State is "firing" while the rule has an open incident, else "ok".
 	State     string    `json:"state"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
-func ruleView(r control.AlertRule) AlertRule {
+func ruleView(r control.AlertRule, firing bool) AlertRule {
+	state := "ok"
+	if firing {
+		state = "firing"
+	}
 	dests := r.DestinationIDs
 	if dests == nil {
 		dests = []string{}
 	}
 	return AlertRule{ID: r.ID, ProjectID: r.ProjectID, Name: r.Name, Type: string(r.Type), ServiceID: sp(r.ServiceID), Environment: sp(r.Environment),
-		Threshold: r.Threshold, WindowMinutes: r.WindowMinutes, Severity: string(r.Severity), DestinationIDs: dests, Enabled: r.Enabled, State: "ok", CreatedAt: r.CreatedAt}
+		Threshold: r.Threshold, WindowMinutes: r.WindowMinutes, Severity: string(r.Severity), DestinationIDs: dests, Enabled: r.Enabled, State: state, CreatedAt: r.CreatedAt}
 }
 
 type Destination struct {

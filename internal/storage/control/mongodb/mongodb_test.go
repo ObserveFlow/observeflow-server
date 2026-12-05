@@ -255,8 +255,8 @@ func TestMigrationBackfillsKeyProjectSlugs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if from, to := s2.Migrated(); from != 1 || to != 2 {
-		t.Errorf("Migrated() = %d, %d; want 1, 2", from, to)
+	if from, to := s2.Migrated(); from != 1 || to != SchemaVersion() {
+		t.Errorf("Migrated() = %d, %d; want 1, %d", from, to, SchemaVersion())
 	}
 	scope, err := s2.APIKeys().LookupByHash(ctx, "h")
 	if err != nil || scope.Project != "booking" {

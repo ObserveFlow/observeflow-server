@@ -3,6 +3,7 @@ package mongodb
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -26,6 +27,8 @@ func (s *Store) APIKeys() control.APIKeys               { return apiKeys{s} }
 func (s *Store) AlertRules() control.AlertRules         { return alertRules{s} }
 func (s *Store) Destinations() control.Destinations     { return destinations{s} }
 func (s *Store) IssueStates() control.IssueStates       { return issueStates{s} }
+func (s *Store) AlertIncidents() control.AlertIncidents { return alertIncidents{s} }
+func (s *Store) Leases() control.Leases                 { return leases{s} }
 func (s *Store) Audit() control.AuditLog                { return auditLog{s} }
 
 // ---------------------------------------------------------------- helpers
@@ -292,7 +295,7 @@ func (r organizations) Delete(ctx context.Context, id control.ID) error {
 		}
 		return r.s.deleteMany(ctx, d("org_id", id),
 			collMembers, collInvitations, collProjects, collServices, collEnvironments, collAPIKeys,
-			collAlertRules, collDestinations, collIssueStates, collAudit)
+			collAlertRules, collDestinations, collIssueStates, collAudit, collIncidents)
 	})
 }
 
@@ -487,7 +490,7 @@ func (r projects) Delete(ctx context.Context, orgID, id control.ID) error {
 			return err
 		}
 		return r.s.deleteMany(ctx, d("org_id", orgID, "project_id", id),
-			collServices, collEnvironments, collAPIKeys, collAlertRules, collIssueStates)
+			collServices, collEnvironments, collAPIKeys, collAlertRules, collIssueStates, collIncidents)
 	})
 }
 
@@ -723,6 +726,10 @@ func (r alertRules) ListByProject(ctx context.Context, orgID, projectID control.
 	return findAll(ctx, r.s.c(collAlertRules), d("org_id", orgID, "project_id", projectID), oldestFirst(), alertRuleDoc.record)
 }
 
+func (r alertRules) ListEnabled(ctx context.Context) ([]control.AlertRule, error) {
+	return findAll(ctx, r.s.c(collAlertRules), d("enabled", true), oldestFirst(), alertRuleDoc.record)
+}
+
 func (r alertRules) Update(ctx context.Context, rule control.AlertRule) (control.AlertRule, error) {
 	var out control.AlertRule
 	err := r.s.atomic(ctx, func(ctx context.Context) error {
@@ -851,4 +858,63 @@ func (r auditLog) List(ctx context.Context, orgID, before control.ID, limit int)
 		opts.SetLimit(int64(limit))
 	}
 	return findAll(ctx, r.s.c(collAudit), filter, opts, auditDoc.record)
+}
+
+// ---------------------------------------------------------------- alert incidents
+
+type alertIncidents struct{ s *Store }
+
+func (r alertIncidents) Create(ctx context.Context, inc control.AlertIncident) error {
+	if inc.ID == "" || inc.RuleID == "" {
+		return control.ErrInvalid
+	}
+	if _, err := findOne[projectDoc](ctx, r.s.c(collProjects), scoped(inc.OrgID, inc.ProjectID)); err != nil {
+		return err
+	}
+	_, err := r.s.c(collIncidents).InsertOne(ctx, toIncidentDoc(inc))
+	if mongo.IsDuplicateKeyError(err) && strings.Contains(err.Error(), "alert_incidents_open_rule") {
+		return control.Conflict("rule_id")
+	}
+	return r.s.conflict(ctx, err, "id")
+}
+
+func (r alertIncidents) Update(ctx context.Context, inc control.AlertIncident) error {
+	doc := toIncidentDoc(inc)
+	res, err := r.s.c(collIncidents).UpdateOne(ctx, scoped(inc.OrgID, inc.ID), set(d(
+		"value", doc.Value, "resolved_at", doc.ResolvedAt, "pending", doc.Pending, "attempts", doc.Attempts,
+		"last_error", doc.LastError, "updated_at", doc.UpdatedAt, "open", doc.Open, "active", doc.Active,
+	)))
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return control.ErrNotFound
+	}
+	return nil
+}
+
+func (r alertIncidents) Active(ctx context.Context) ([]control.AlertIncident, error) {
+	return findAll(ctx, r.s.c(collIncidents), d("active", true), oldestFirst(), incidentDoc.record)
+}
+
+func (r alertIncidents) ListByProject(ctx context.Context, orgID, projectID control.ID, from, to time.Time, limit int) ([]control.AlertIncident, error) {
+	filter := d("org_id", orgID, "project_id", projectID, "triggered_at", d("$lt", to),
+		"$or", bson.A{d("open", true), d("resolved_at", d("$gte", from))})
+	opts := options.Find().SetSort(d("triggered_at", -1, "_id", -1)).SetLimit(int64(limit))
+	return findAll(ctx, r.s.c(collIncidents), filter, opts, incidentDoc.record)
+}
+
+// ---------------------------------------------------------------- leases
+
+type leases struct{ s *Store }
+
+func (r leases) Acquire(ctx context.Context, name, holder string, ttl time.Duration, now time.Time) (bool, error) {
+	_, err := r.s.c(collLeases).UpdateOne(ctx,
+		d("_id", name, "$or", bson.A{d("holder", holder), d("expires_at", d("$lte", now))}),
+		set(d("holder", holder, "expires_at", now.Add(ttl))),
+		options.UpdateOne().SetUpsert(true))
+	if mongo.IsDuplicateKeyError(err) {
+		return false, nil // another holder's lease is valid: the upsert collided with it
+	}
+	return err == nil, err
 }

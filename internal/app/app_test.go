@@ -202,7 +202,7 @@ func TestGRPCIngest(t *testing.T) {
 	if res.GetAcceptedCount() != 1 || len(res.GetRejections()) != 1 {
 		t.Fatalf("response = %+v", res)
 	}
-	stored := b.Events()
+	stored := b.All()
 	if len(stored) != 1 || stored[0].Source.Service != "billing-worker" {
 		t.Fatalf("stored = %+v", stored)
 	}
@@ -224,8 +224,8 @@ func TestGRPCClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
-	if res.GetAcceptedCount() != 1 || b.Count("booking") != 1 {
-		t.Errorf("accepted %d, stored %d", res.GetAcceptedCount(), b.Count("booking"))
+	if res.GetAcceptedCount() != 1 || b.CountProject("booking") != 1 {
+		t.Errorf("accepted %d, stored %d", res.GetAcceptedCount(), b.CountProject("booking"))
 	}
 	if !sawPeer.Load() {
 		t.Error("server did not see a gRPC peer")
@@ -264,8 +264,8 @@ func TestTLS(t *testing.T) {
 			t.Error("plaintext request to the TLS port succeeded")
 		}
 	}
-	if b.Count("booking") != 1 {
-		t.Errorf("stored %d events, want 1", b.Count("booking"))
+	if b.CountProject("booking") != 1 {
+		t.Errorf("stored %d events, want 1", b.CountProject("booking"))
 	}
 }
 
@@ -407,7 +407,7 @@ func TestGracefulShutdown(t *testing.T) {
 	if err := <-stopped; err != nil {
 		t.Errorf("Serve returned %v, want nil after a graceful shutdown", err)
 	}
-	if b.Count("booking") != 1 {
+	if b.CountProject("booking") != 1 {
 		t.Error("the in-flight event was not stored")
 	}
 	if !b.closed.Load() {

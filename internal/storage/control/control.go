@@ -46,6 +46,8 @@ type Store interface {
 	AlertRules() AlertRules
 	Destinations() Destinations
 	IssueStates() IssueStates
+	AlertIncidents() AlertIncidents
+	Leases() Leases
 	Audit() AuditLog
 
 	// WithTx runs fn in one transaction: either every write fn makes through
@@ -199,6 +201,9 @@ type AlertRules interface {
 	Create(ctx context.Context, r AlertRule) error
 	Get(ctx context.Context, orgID, id ID) (AlertRule, error)
 	ListByProject(ctx context.Context, orgID, projectID ID) ([]AlertRule, error)
+	// ListEnabled returns every enabled rule of every organization, for the
+	// alert evaluator.
+	ListEnabled(ctx context.Context) ([]AlertRule, error)
 	// Update replaces the rule's editable fields with r's; IDs, project and
 	// CreatedAt are kept. It checks references as Create does.
 	Update(ctx context.Context, r AlertRule) (AlertRule, error)
@@ -221,6 +226,31 @@ type IssueStates interface {
 	List(ctx context.Context, orgID, projectID ID, fingerprints []string) ([]IssueState, error)
 	// Put creates or replaces the state. The project must exist in the organization.
 	Put(ctx context.Context, s IssueState) error
+}
+
+type AlertIncidents interface {
+	// Create stores a new incident. The project must exist in the
+	// organization (ErrNotFound otherwise); an open incident for the same
+	// rule is a conflict on "rule_id".
+	Create(ctx context.Context, i AlertIncident) error
+	// Update replaces the incident's value, resolution, pending
+	// notifications, attempts and last error. IDs, rule details and
+	// TriggeredAt are kept.
+	Update(ctx context.Context, i AlertIncident) error
+	// Active returns, across organizations, the incidents that are open or
+	// still have notifications to send.
+	Active(ctx context.Context) ([]AlertIncident, error)
+	// ListByProject returns up to limit incidents of the project that were
+	// open at some point in [from, to), most recently triggered first.
+	ListByProject(ctx context.Context, orgID, projectID ID, from, to time.Time, limit int) ([]AlertIncident, error)
+}
+
+// Leases elect one holder for work only one service instance should do,
+// such as evaluating alert rules.
+type Leases interface {
+	// Acquire takes or renews the named lease for holder until now+ttl. It
+	// reports false, without error, while another holder's lease is valid.
+	Acquire(ctx context.Context, name, holder string, ttl time.Duration, now time.Time) (bool, error)
 }
 
 type AuditLog interface {

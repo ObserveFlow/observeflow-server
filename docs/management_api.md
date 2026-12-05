@@ -17,7 +17,7 @@ The build follows this design, with these deviations. The text below them still 
 | M4, Q1: `server.ui_dir` | `management.ui_dir`, next to the other management settings (`listen_address`, `public_url`, `allowed_origins`, `trusted_proxies`) | Keeps every management setting in one block. |
 | M9: admins can copy reset links from the dashboard | **Dropped.** Without SMTP, reset and verification links go to the log, and only invitation links come back to the admin (`CreatedInvitation.link`). | A reset link in an admin's hands lets that admin take over the account. The log is already restricted to operators. |
 | M9: public sign-up needs `require_email_verification: false` without SMTP | Turning on public sign-up is refused unless email is delivered | It's a simpler rule, and it closes the gap where strangers sign up with addresses nobody verified. |
-| Telemetry queries (overview, logs, errors, events, traces, metrics, alert history) | Routes exist and check access, then answer `501 not_implemented` (logged at `debug`). Issue state (`PUT /issues/{fingerprint}`) is stored. | The telemetry store has no query side yet. The UI's mock backend is the reference until it does. |
+| Telemetry queries (overview, logs, errors, events, traces, metrics, alert history) | Implemented over `telemetry.Reader` (MongoDB and memory stores); see [telemetry_query_plan.md](telemetry_query_plan.md). Traces and metrics answer with empty results until they are ingested. Issue state (`PUT /issues/{fingerprint}`) is stored. | First built as `501` stubs while the telemetry store had no query side. |
 | UI types generated with `openapi-typescript` | A small generator, `observeflow-ui/scripts/gen-api-types.mjs`, plus a compile-time contract check between the generated and hand-written types | `openapi-typescript` needs the TypeScript 5 compiler API, and the UI uses TypeScript 7. The document uses only a small subset of JSON Schema. |
 
 End-to-end check: an `http`-mode build was served from `management.ui_dir` against a MongoDB replica set control plane. The flow went through setup, onboarding, key creation, an invitation link shown without SMTP, the sessions list, sign-out, invited sign-up as a member (with no admin controls shown), public sign-up disabled, and signing back in. The server returned no 5xx other than the expected telemetry 501s.
@@ -155,7 +155,7 @@ Roles: **V** viewer, **M** member, **A** admin, **O** owner (each includes the o
 | GET | `/orgs/{org}/audit-log?before=&limit=` | A | Newest first, cursor = entry ID |
 | GET/POST | `/orgs/{org}/destinations` | V / A | Responses mask secrets in `target` (control plane Q2) |
 | DELETE | `/orgs/{org}/destinations/{id}` | A | Also removed from rules |
-| POST | `/orgs/{org}/destinations/{id}/test` | M | Sends a test notification once alert delivery exists; until then 501 |
+| POST | `/orgs/{org}/destinations/{id}/test` | M | Sends a test notification (webhook, Slack, PagerDuty; email when SMTP is configured). `503 delivery_failed` when it cannot be delivered |
 
 ### Projects, services, environments, keys
 
