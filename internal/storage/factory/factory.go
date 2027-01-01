@@ -1,6 +1,5 @@
 // Package factory opens the storage the configuration asks for: telemetry
-// (events) and the control plane. The rest of
-// the service depends only on the interfaces it returns.
+// (events), the control plane, and optionally the multi-owner platform registry.
 package factory
 
 import (
@@ -23,6 +22,10 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control/memory"
 	controlmongo "github.com/ObserveFlow/observeflow-server/internal/storage/control/mongodb"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/mongostore"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/ownerdb"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/platform"
+	platformmemory "github.com/ObserveFlow/observeflow-server/internal/storage/platform/memory"
+	platformmongo "github.com/ObserveFlow/observeflow-server/internal/storage/platform/mongodb"
 	"github.com/ObserveFlow/observeflow-server/internal/telemetry"
 )
 
@@ -44,10 +47,18 @@ type Telemetry interface {
 
 // Stores are the opened stores.
 type Stores struct {
+	// Telemetry and Control are set in compat (single-database) mode.
 	Telemetry Telemetry
 	Control   control.Store
 
-	// shared is a client used by both stores, which Close disconnects last.
+	// Platform and Owners are set in multi-owner mode.
+	Platform platform.Store
+	Owners   *ownerdb.Resolver
+
+	// MultiOwner is true when per-owner databases are in use.
+	MultiOwner bool
+
+	// shared is a client used by stores, which Close disconnects last.
 	shared *mongo.Client
 }
 
@@ -63,6 +74,13 @@ var ErrNoControlPlane = errors.New("storage.control is not set in the configurat
 
 // Open opens every configured store. On error, whatever was opened is closed.
 func Open(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts Options) (_ *Stores, err error) {
+	if cfg.MultiOwnerEnabled() {
+		return openMultiOwner(ctx, cfg, logger, opts)
+	}
+	return openCompat(ctx, cfg, logger, opts)
+}
+
+func openCompat(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts Options) (_ *Stores, err error) {
 	t, ctl := cfg.Storage.Telemetry, cfg.Storage.Control
 	s := &Stores{}
 	defer func() {
@@ -92,10 +110,6 @@ func Open(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts Opt
 		}
 	}
 
-	// The control plane opens first: on a server without transactions it
-	// fails before telemetry has created anything. Results are assigned only
-	// on success, because a failed Open returns a nil pointer, which in an
-	// interface would not compare equal to nil.
 	if ctl == nil {
 		return nil, ErrNoControlPlane
 	}
@@ -112,6 +126,91 @@ func Open(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts Opt
 	return s, nil
 }
 
+func openMultiOwner(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts Options) (_ *Stores, err error) {
+	s := &Stores{MultiOwner: true}
+	defer func() {
+		if err != nil {
+			_ = s.Close(context.Background())
+		}
+	}()
+
+	uri := cfg.Storage.Control.MongoDB.URI
+	connectTimeout := cfg.Storage.Control.MongoDB.ConnectTimeout.Std()
+	maxPool := cfg.Storage.Control.MongoDB.MaxPoolSize
+	if cfg.Storage.Telemetry.Type == config.StorageMongoDB {
+		uri = cfg.Storage.Telemetry.MongoDB.URI
+		connectTimeout = cfg.Storage.Telemetry.MongoDB.ConnectTimeout.Std()
+		maxPool = cfg.Storage.Telemetry.MongoDB.MaxPoolSize
+	}
+	s.shared, err = mongo.Connect(options.Client().
+		ApplyURI(uri).
+		SetAppName("observeflow").
+		SetConnectTimeout(connectTimeout).
+		SetServerSelectionTimeout(connectTimeout).
+		SetMaxPoolSize(maxPool))
+	if err != nil {
+		return nil, fmt.Errorf("mongodb: %w", err)
+	}
+
+	plat, err := openPlatform(ctx, cfg, s.shared, opts)
+	if err != nil {
+		return nil, fmt.Errorf("platform storage: %w", err)
+	}
+	s.Platform = plat
+
+	owners, err := ownerdb.New(ctx, ownerdb.Options{
+		Config: cfg, Logger: logger, Client: s.shared, Platform: plat, NoMigrate: opts.NoMigrate,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("owner databases: %w", err)
+	}
+	s.Owners = owners
+
+	// Placeholder telemetry for process-level Ready checks when no owner is provisioned yet.
+	s.Telemetry = readyTelemetry{client: s.shared}
+	return s, nil
+}
+
+// readyTelemetry embeds empty readers/writers and only implements Ready/Close/Process.
+type readyTelemetry struct {
+	telemetry.Empty
+	telemetry.EmptySignals
+	client *mongo.Client
+}
+
+func (r readyTelemetry) Process(context.Context, []event.Event) error { return nil }
+func (r readyTelemetry) Ready(ctx context.Context) error {
+	if r.client == nil {
+		return nil
+	}
+	return r.client.Ping(ctx, nil)
+}
+func (r readyTelemetry) Close(context.Context) error { return nil }
+
+func openPlatform(ctx context.Context, cfg *config.Config, shared *mongo.Client, opts Options) (platform.Store, error) {
+	p := cfg.Storage.Platform
+	if p == nil {
+		return nil, errors.New("storage.platform is required for multi-owner mode")
+	}
+	if p.Type == config.StorageMemory {
+		return platformmemory.New(), nil
+	}
+	m := p.MongoDB
+	o := platformmongo.Options{
+		URI:            m.URI,
+		Database:       m.Database,
+		WriteConcern:   m.WriteConcern,
+		ConnectTimeout: m.ConnectTimeout.Std(),
+		MaxPoolSize:    m.MaxPoolSize,
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, max(m.ConnectTimeout.Std(), time.Second))
+	defer cancel()
+	if shared != nil {
+		return platformmongo.OpenWithClient(connectCtx, shared, o)
+	}
+	return platformmongo.Open(connectCtx, o)
+}
+
 func openTelemetry(ctx context.Context, t config.TelemetryStorage, shared *mongo.Client, logger *slog.Logger) (Telemetry, error) {
 	if t.Type == config.StorageDevLog {
 		logger.Warn("telemetry storage type is devlog: events are written to the log and not stored")
@@ -120,6 +219,9 @@ func openTelemetry(ctx context.Context, t config.TelemetryStorage, shared *mongo
 	if t.Type == config.StorageMemory {
 		logger.Warn("telemetry storage type is memory: events are lost when the service stops", "max_events", memoryTelemetryLimit)
 		return telemetrymemory.NewBounded(memoryTelemetryLimit), nil
+	}
+	if t.Type == config.StorageClickHouse {
+		return nil, errors.New("storage.telemetry.type \"clickhouse\" is not implemented yet")
 	}
 	m := t.MongoDB
 	days := t.RetentionDays
@@ -160,6 +262,9 @@ func OpenControl(ctx context.Context, cfg *config.Config, opts Options) (control
 	if cfg.Storage.Control == nil {
 		return nil, ErrNoControlPlane
 	}
+	if cfg.MultiOwnerEnabled() {
+		return nil, errors.New("OpenControl is not supported in multi-owner mode; use the owner database resolver")
+	}
 	return openControl(ctx, *cfg.Storage.Control, cfg.Auth, nil, opts)
 }
 
@@ -194,8 +299,15 @@ func openControl(ctx context.Context, c config.ControlStorage, auth config.Auth,
 
 // Ready reports whether every store can serve requests.
 func (s *Stores) Ready(ctx context.Context) error {
-	if err := s.Telemetry.Ready(ctx); err != nil {
-		return fmt.Errorf("telemetry storage: %w", err)
+	if s.Platform != nil {
+		if err := s.Platform.Ready(ctx); err != nil {
+			return fmt.Errorf("platform storage: %w", err)
+		}
+	}
+	if s.Telemetry != nil {
+		if err := s.Telemetry.Ready(ctx); err != nil {
+			return fmt.Errorf("telemetry storage: %w", err)
+		}
 	}
 	if s.Control != nil {
 		if err := s.Control.Ready(ctx); err != nil {
@@ -208,6 +320,12 @@ func (s *Stores) Ready(ctx context.Context) error {
 // Close closes every opened store, then the shared client.
 func (s *Stores) Close(ctx context.Context) error {
 	var errs []error
+	if s.Owners != nil {
+		errs = append(errs, s.Owners.Close(ctx))
+	}
+	if s.Platform != nil {
+		errs = append(errs, s.Platform.Close(ctx))
+	}
 	if s.Control != nil {
 		errs = append(errs, s.Control.Close(ctx))
 	}
@@ -224,6 +342,14 @@ func (s *Stores) Close(ctx context.Context) error {
 // and check-config.
 func Describe(cfg *config.Config) string {
 	t, ctl := cfg.Storage.Telemetry, cfg.Storage.Control
+	if cfg.MultiOwnerEnabled() {
+		out := fmt.Sprintf("multi-owner (template %s)", ctl.MongoDB.DatabaseTemplate)
+		if p := cfg.Storage.Platform; p != nil && p.Type == config.StorageMongoDB {
+			out += fmt.Sprintf(", platform mongodb (database %s)", p.MongoDB.Database)
+		}
+		out += ", telemetry " + t.Type
+		return out
+	}
 	out := "telemetry " + t.Type
 	if t.Type == config.StorageMongoDB {
 		out += fmt.Sprintf(" (database %s, collection %s)", t.MongoDB.Database, t.MongoDB.Collection)

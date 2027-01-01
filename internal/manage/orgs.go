@@ -15,6 +15,7 @@ import (
 
 	omail "github.com/ObserveFlow/observeflow-server/internal/mail"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/platform"
 )
 
 const invitationTTL = 7 * 24 * time.Hour
@@ -22,7 +23,7 @@ const invitationTTL = 7 * 24 * time.Hour
 // ---------------------------------------------------------------- organizations
 
 func (s *Service) ListOrgs(ctx context.Context, a Actor) ([]control.MembershipWithOrg, error) {
-	return s.store.Members().ListByUser(ctx, a.User.ID)
+	return s.ctl(a).Members().ListByUser(ctx, a.User.ID)
 }
 
 func checkOrgName(name string) (string, error) {
@@ -47,7 +48,7 @@ func (s *Service) CreateOrg(ctx context.Context, a Actor, name string) (control.
 	now := s.now()
 	org := control.Organization{ID: control.NewID(), Name: name, CreatedAt: now,
 		Settings: control.OrgSettings{RequireEmailVerification: true, DefaultMemberRole: control.RoleMember}}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		base := control.Slugify(name)
 		org.Slug = base
 		for i := 0; ; i++ {
@@ -139,7 +140,7 @@ func (s *Service) UpdateOrg(ctx context.Context, a Actor, orgID control.ID, c Or
 		upd.Settings = &settings
 	}
 	var out control.Organization
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		var err error
 		if out, err = tx.Organizations().Update(ctx, orgID, upd); err != nil {
 			return err
@@ -159,7 +160,7 @@ func (s *Service) DeleteOrg(ctx context.Context, a Actor, orgID control.ID, conf
 	if confirm != acc.org.Slug {
 		return field("confirm", "type the organization's slug, "+acc.org.Slug+", to confirm")
 	}
-	if err := s.store.Organizations().Delete(ctx, orgID); err != nil {
+	if err := s.ctl(a).Organizations().Delete(ctx, orgID); err != nil {
 		return err
 	}
 	s.logger.Info("organization deleted", "org_id", orgID, "name", acc.org.Name, "by", a.User.Email)
@@ -172,7 +173,7 @@ func (s *Service) ListMembers(ctx context.Context, a Actor, orgID control.ID) ([
 	if _, err := s.member(ctx, a, orgID, control.RoleViewer); err != nil {
 		return nil, err
 	}
-	return s.store.Members().ListByOrg(ctx, orgID)
+	return s.ctl(a).Members().ListByOrg(ctx, orgID)
 }
 
 var errLastOwner = conflict("last_owner", "an organization needs at least one owner; make someone else an owner first", nil)
@@ -187,14 +188,14 @@ func (s *Service) SetRole(ctx context.Context, a Actor, orgID, userID control.ID
 	if !role.Valid() {
 		return control.MemberWithUser{}, field("role", "choose viewer, member, admin or owner")
 	}
-	target, err := s.store.Members().Get(ctx, orgID, userID)
+	target, err := s.ctl(a).Members().Get(ctx, orgID, userID)
 	if err != nil {
 		return control.MemberWithUser{}, fromStore(err, "member", nil)
 	}
 	if (role == control.RoleOwner || target.Role == control.RoleOwner) && acc.member.Role != control.RoleOwner {
 		return control.MemberWithUser{}, forbidden("forbidden", "only an owner can grant or remove the owner role")
 	}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if err := tx.Members().SetRole(ctx, orgID, userID, role); err != nil {
 			return err
 		}
@@ -209,11 +210,11 @@ func (s *Service) SetRole(ctx context.Context, a Actor, orgID, userID control.ID
 	if err != nil {
 		return control.MemberWithUser{}, err
 	}
-	return s.memberWithUser(ctx, orgID, userID)
+	return s.memberWithUser(ctx, s.ctl(a), orgID, userID)
 }
 
-func (s *Service) memberWithUser(ctx context.Context, orgID, userID control.ID) (control.MemberWithUser, error) {
-	list, err := s.store.Members().ListByOrg(ctx, orgID)
+func (s *Service) memberWithUser(ctx context.Context, st control.Store, orgID, userID control.ID) (control.MemberWithUser, error) {
+	list, err := st.Members().ListByOrg(ctx, orgID)
 	if err != nil {
 		return control.MemberWithUser{}, err
 	}
@@ -236,14 +237,14 @@ func (s *Service) RemoveMember(ctx context.Context, a Actor, orgID, userID contr
 	if err != nil {
 		return err
 	}
-	target, err := s.store.Members().Get(ctx, orgID, userID)
+	target, err := s.ctl(a).Members().Get(ctx, orgID, userID)
 	if err != nil {
 		return fromStore(err, "member", nil)
 	}
 	if target.Role == control.RoleOwner && acc.member.Role != control.RoleOwner {
 		return forbidden("forbidden", "only an owner can remove an owner")
 	}
-	return s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	return s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if err := tx.Members().Remove(ctx, orgID, userID); err != nil {
 			return err
 		}
@@ -274,7 +275,7 @@ func (s *Service) ListInvitations(ctx context.Context, a Actor, orgID control.ID
 	if _, err := s.member(ctx, a, orgID, control.RoleAdmin); err != nil {
 		return nil, err
 	}
-	return s.store.Invitations().ListPending(ctx, orgID)
+	return s.ctl(a).Invitations().ListPending(ctx, orgID)
 }
 
 func (s *Service) CreateInvitation(ctx context.Context, a Actor, orgID control.ID, email string, role control.Role) (InvitationResult, error) {
@@ -302,7 +303,7 @@ func (s *Service) CreateInvitation(ctx context.Context, a Actor, orgID control.I
 	now := s.now()
 	inv := control.Invitation{ID: control.NewID(), OrgID: orgID, Email: email, Role: role, TokenHash: hash, InvitedBy: a.User.ID,
 		InvitedByName: a.User.Name, Status: control.InvitationPending, CreatedAt: now, ExpiresAt: now.Add(invitationTTL)}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if u, err := tx.Users().GetByEmail(ctx, email); err == nil {
 			if _, err := tx.Members().Get(ctx, orgID, u.ID); err == nil {
 				return conflict("conflict", email+" is already a member", map[string]string{"email": "already a member"})
@@ -328,6 +329,11 @@ func (s *Service) CreateInvitation(ctx context.Context, a Actor, orgID control.I
 	if err != nil {
 		return InvitationResult{}, err
 	}
+	if s.multiOwner && s.platform != nil && a.OwnerID != "" {
+		_ = s.platform.InvitationRoutes().Upsert(ctx, platform.InvitationRoute{
+			Hash: hash, OwnerID: a.OwnerID, CreatedAt: now,
+		})
+	}
 	link := s.link(a.Request, "/accept-invite", token)
 	res := InvitationResult{Invitation: inv}
 	if !s.send(ctx, omail.Invitation(email, a.User.Name, acc.org.Name, string(role), link)) {
@@ -340,7 +346,7 @@ func (s *Service) RevokeInvitation(ctx context.Context, a Actor, orgID, id contr
 	if _, err := s.member(ctx, a, orgID, control.RoleAdmin); err != nil {
 		return err
 	}
-	return s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	return s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		inv, err := tx.Invitations().Get(ctx, orgID, id)
 		if err != nil {
 			return fromStore(err, "invitation", nil)
@@ -367,20 +373,39 @@ type InvitationInfo struct {
 
 var errBadInvitation = notFound("invitation (the link is invalid, expired or already used)")
 
-func (s *Service) pendingInvitation(ctx context.Context, token string) (control.Invitation, error) {
-	inv, err := s.store.Invitations().GetByToken(ctx, hashToken(token))
+func (s *Service) pendingInvitation(ctx context.Context, st control.Store, token string) (control.Invitation, error) {
+	inv, err := st.Invitations().GetByToken(ctx, hashToken(token))
 	if errors.Is(err, control.ErrNotFound) || (err == nil && (inv.Status != control.InvitationPending || !inv.ExpiresAt.After(s.now()))) {
 		return control.Invitation{}, errBadInvitation
 	}
 	return inv, err
 }
 
+// resolveInvitationStore finds the control store that holds an invitation token.
+func (s *Service) resolveInvitationStore(ctx context.Context, token string) (control.Store, error) {
+	if !s.multiOwner || s.platform == nil {
+		return s.store, nil
+	}
+	route, err := s.platform.InvitationRoutes().GetByHash(ctx, hashToken(token))
+	if errors.Is(err, control.ErrNotFound) {
+		return nil, errBadInvitation
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.owners.Control(ctx, route.OwnerID)
+}
+
 func (s *Service) LookupInvitation(ctx context.Context, token string) (InvitationInfo, error) {
-	inv, err := s.pendingInvitation(ctx, token)
+	st, err := s.resolveInvitationStore(ctx, token)
 	if err != nil {
 		return InvitationInfo{}, err
 	}
-	org, err := s.store.Organizations().Get(ctx, inv.OrgID)
+	inv, err := s.pendingInvitation(ctx, st, token)
+	if err != nil {
+		return InvitationInfo{}, err
+	}
+	org, err := st.Organizations().Get(ctx, inv.OrgID)
 	if err != nil {
 		return InvitationInfo{}, fromStore(err, "invitation", nil)
 	}
@@ -390,14 +415,14 @@ func (s *Service) LookupInvitation(ctx context.Context, token string) (Invitatio
 // AcceptInvitation adds the caller to the organization. The invitation must
 // be for the caller's email; accepting it also verifies that email.
 func (s *Service) AcceptInvitation(ctx context.Context, a Actor, token string) (SessionView, error) {
-	inv, err := s.pendingInvitation(ctx, token)
+	inv, err := s.pendingInvitation(ctx, s.ctl(a), token)
 	if err != nil {
 		return SessionView{}, err
 	}
 	if inv.Email != a.User.Email {
 		return SessionView{}, forbidden("wrong_account", "this invitation is for "+inv.Email+"; sign in with that account to accept it")
 	}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if a.User.EmailVerifiedAt.IsZero() {
 			now := s.now()
 			if _, err := tx.Users().Update(ctx, a.User.ID, control.UserUpdate{EmailVerifiedAt: &now}); err != nil {
@@ -409,11 +434,15 @@ func (s *Service) AcceptInvitation(ctx context.Context, a Actor, token string) (
 	if err != nil {
 		return SessionView{}, err
 	}
-	u, err := s.store.Users().Get(ctx, a.User.ID)
+	u, err := s.ctl(a).Users().Get(ctx, a.User.ID)
 	if err != nil {
 		return SessionView{}, err
 	}
-	return s.view(ctx, u)
+	if s.multiOwner && s.platform != nil && a.User.EmailVerifiedAt.IsZero() && !u.EmailVerifiedAt.IsZero() {
+		now := u.EmailVerifiedAt
+		_, _ = s.platform.Users().Update(ctx, a.User.ID, platform.UserUpdate{EmailVerifiedAt: &now})
+	}
+	return s.view(ctx, s.ctl(a), u, a.OwnerID)
 }
 
 // joinWithInvitation adds the membership (unless it exists) and marks the
@@ -444,7 +473,7 @@ func (s *Service) ListAudit(ctx context.Context, a Actor, orgID, before control.
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	return s.store.Audit().List(ctx, orgID, before, limit)
+	return s.ctl(a).Audit().List(ctx, orgID, before, limit)
 }
 
 // ---------------------------------------------------------------- destinations
@@ -453,7 +482,7 @@ func (s *Service) ListDestinations(ctx context.Context, a Actor, orgID control.I
 	if _, err := s.member(ctx, a, orgID, control.RoleViewer); err != nil {
 		return nil, err
 	}
-	return s.store.Destinations().List(ctx, orgID)
+	return s.ctl(a).Destinations().List(ctx, orgID)
 }
 
 func (s *Service) CreateDestination(ctx context.Context, a Actor, orgID control.ID, typ control.DestinationType, name, target string) (control.Destination, error) {
@@ -485,7 +514,7 @@ func (s *Service) CreateDestination(ctx context.Context, a Actor, orgID control.
 		return control.Destination{}, invalid("check the highlighted fields", fields)
 	}
 	d := control.Destination{ID: control.NewID(), OrgID: orgID, Type: typ, Name: name, Target: target, CreatedAt: s.now()}
-	err := s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err := s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if err := tx.Destinations().Create(ctx, d); err != nil {
 			return err
 		}
@@ -498,7 +527,7 @@ func (s *Service) DeleteDestination(ctx context.Context, a Actor, orgID, id cont
 	if _, err := s.member(ctx, a, orgID, control.RoleAdmin); err != nil {
 		return err
 	}
-	return s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	return s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		d, err := tx.Destinations().Get(ctx, orgID, id)
 		if err != nil {
 			return fromStore(err, "destination", nil)
@@ -515,7 +544,7 @@ func (s *Service) TestDestination(ctx context.Context, a Actor, orgID, id contro
 	if _, err := s.member(ctx, a, orgID, control.RoleMember); err != nil {
 		return err
 	}
-	d, err := s.store.Destinations().Get(ctx, orgID, id)
+	d, err := s.ctl(a).Destinations().Get(ctx, orgID, id)
 	if err != nil {
 		return fromStore(err, "destination", nil)
 	}

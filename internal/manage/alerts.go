@@ -37,17 +37,17 @@ func (s *Service) AlertHistory(ctx context.Context, a Actor, orgID, projectID co
 	if _, _, err := s.project(ctx, a, orgID, projectID, control.RoleViewer); err != nil {
 		return nil, err
 	}
-	return s.alertHistory(ctx, orgID, projectID, r)
+	return s.alertHistory(ctx, a, orgID, projectID, r)
 }
 
 // maxAvailabilityWindow bounds how far back silence is looked for.
 const maxAvailabilityWindow = 7 * 24 * time.Hour
 
-func (s *Service) alertHistory(ctx context.Context, orgID, projectID control.ID, r TimeRange) ([]AlertEvent, error) {
+func (s *Service) alertHistory(ctx context.Context, a Actor, orgID, projectID control.ID, r TimeRange) ([]AlertEvent, error) {
 	if s.recorded {
-		return s.incidentHistory(ctx, orgID, projectID, r)
+		return s.incidentHistory(ctx, a, orgID, projectID, r)
 	}
-	rules, err := s.store.AlertRules().ListByProject(ctx, orgID, projectID)
+	rules, err := s.ctl(a).AlertRules().ListByProject(ctx, orgID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -60,11 +60,11 @@ func (s *Service) alertHistory(ctx context.Context, orgID, projectID control.ID,
 		var events []AlertEvent
 		switch rule.Type {
 		case control.AlertCriticalError:
-			events, err = s.crashAlerts(ctx, rule, r, now)
+			events, err = s.crashAlerts(ctx, a, rule, r, now)
 		case control.AlertAvailability:
-			events, err = s.silenceAlerts(ctx, rule, r, now)
+			events, err = s.silenceAlerts(ctx, a, rule, r, now)
 		case control.AlertErrorRate, control.AlertLatency:
-			events, err = s.requestAlerts(ctx, rule, r, now)
+			events, err = s.requestAlerts(ctx, a, rule, r, now)
 		}
 		if err != nil {
 			return nil, err
@@ -102,10 +102,10 @@ func window(rule control.AlertRule) time.Duration {
 // crashAlerts fires once per issue with unhandled errors that first
 // appeared in the range. It resolves once the issue has been quiet for the
 // rule's window.
-func (s *Service) crashAlerts(ctx context.Context, rule control.AlertRule, r TimeRange, now time.Time) ([]AlertEvent, error) {
+func (s *Service) crashAlerts(ctx context.Context, a Actor, rule control.AlertRule, r TimeRange, now time.Time) ([]AlertEvent, error) {
 	q := ruleQuery(rule)
 	q.From, q.To = r.From, r.To
-	groups, err := s.telemetry.Issues(ctx, q, telemetry.Bucketing{}, maxIssueGroups)
+	groups, err := s.tel(a).Issues(ctx, q, telemetry.Bucketing{}, maxIssueGroups)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func (s *Service) crashAlerts(ctx context.Context, rule control.AlertRule, r Tim
 			fps = append(fps, g.Fingerprint)
 		}
 	}
-	totals, err := s.telemetry.IssueTotals(ctx, rule.OrgID, rule.ProjectID, fps)
+	totals, err := s.tel(a).IssueTotals(ctx, rule.OrgID, rule.ProjectID, fps)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +141,7 @@ func (s *Service) crashAlerts(ctx context.Context, rule control.AlertRule, r Tim
 
 // silenceAlerts fires when the rule's scope sends nothing for threshold
 // minutes after having sent something, and resolves when events return.
-func (s *Service) silenceAlerts(ctx context.Context, rule control.AlertRule, r TimeRange, now time.Time) ([]AlertEvent, error) {
+func (s *Service) silenceAlerts(ctx context.Context, a Actor, rule control.AlertRule, r TimeRange, now time.Time) ([]AlertEvent, error) {
 	threshold := int(rule.Threshold)
 	if threshold < 1 {
 		return nil, nil
@@ -163,7 +163,7 @@ func (s *Service) silenceAlerts(ctx context.Context, rule control.AlertRule, r T
 	b := telemetry.Bucketing{Start: start, Width: time.Minute, Count: n}
 	q := ruleQuery(rule)
 	q.From, q.To = start, start.Add(time.Duration(n)*time.Minute)
-	counts, err := s.telemetry.Histogram(ctx, q, b, telemetry.GroupNone)
+	counts, err := s.tel(a).Histogram(ctx, q, b, telemetry.GroupNone)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +207,7 @@ func (s *Service) silenceAlerts(ctx context.Context, rule control.AlertRule, r T
 // windows of WindowMinutes. A run of windows over the threshold is one
 // alert: it triggers when the first window ends and resolves when the first
 // window back under it ends.
-func (s *Service) requestAlerts(ctx context.Context, rule control.AlertRule, r TimeRange, now time.Time) ([]AlertEvent, error) {
+func (s *Service) requestAlerts(ctx context.Context, a Actor, rule control.AlertRule, r TimeRange, now time.Time) ([]AlertEvent, error) {
 	w := window(rule)
 	end := r.To
 	if end.After(now) {
@@ -229,7 +229,7 @@ func (s *Service) requestAlerts(ctx context.Context, rule control.AlertRule, r T
 	if rule.Environment != "" {
 		q.Environments = []string{rule.Environment}
 	}
-	stats, err := s.signals.SpanStats(ctx, q, telemetry.Bucketing{Start: start, Width: w, Count: n}, telemetry.GroupNone)
+	stats, err := s.sig(a).SpanStats(ctx, q, telemetry.Bucketing{Start: start, Width: w, Count: n}, telemetry.GroupNone)
 	if err != nil {
 		return nil, err
 	}

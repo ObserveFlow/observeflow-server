@@ -35,6 +35,7 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/otlp"
 	"github.com/ObserveFlow/observeflow-server/internal/manage"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/factory"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/ownerdb"
 )
 
 const (
@@ -94,7 +95,11 @@ func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores, opts
 	gin.SetMode(gin.ReleaseMode)
 
 	var keyStore auth.KeyStore
-	if stores.Control != nil {
+	switch {
+	case stores.MultiOwner && stores.Platform != nil && stores.Owners != nil:
+		keyStore = &ownerdb.KeyStore{Platform: stores.Platform, Owners: stores.Owners}
+		stores.Telemetry = &ownerdb.Telemetry{Owners: stores.Owners}
+	case stores.Control != nil:
 		keyStore = stores.Control.APIKeys()
 	}
 	keys := auth.NewKeyCache(keyStore, auth.KeyCacheOptions{
@@ -191,10 +196,12 @@ func build(cfg *config.Config, logger *slog.Logger, stores *factory.Stores, opts
 		rootHandler = h2c.NewHandler(rootHandler, h2)
 	}
 
-	if stores.Control != nil {
+	if stores.Control != nil || stores.MultiOwner {
 		manager := manage.New(manage.Options{
 			Store: stores.Control, Telemetry: stores.Telemetry, Signals: stores.Telemetry, Events: stores.Telemetry,
-			Mailer: mail.New(cfg.Mail, logger), Logger: logger,
+			Platform: stores.Platform, Owners: stores.Owners, MultiOwner: stores.MultiOwner,
+			SignupMode: cfg.SignupMode(),
+			Mailer:     mail.New(cfg.Mail, logger), Logger: logger,
 			Auth: cfg.Auth, Version: opts.Version, PublicURL: cfg.Management.PublicURL,
 			RecordedAlerts: cfg.Alerts.Evaluate,
 		})

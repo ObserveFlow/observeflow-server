@@ -13,6 +13,7 @@ import (
 
 	"github.com/ObserveFlow/observeflow-server/internal/auth"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/platform"
 )
 
 // ---------------------------------------------------------------- projects
@@ -23,8 +24,8 @@ type ProjectInfo struct {
 	ServiceCount int
 }
 
-func (s *Service) projectInfo(ctx context.Context, p control.Project) (ProjectInfo, error) {
-	svcs, err := s.store.Services().ListByProject(ctx, p.OrgID, p.ID)
+func (s *Service) projectInfo(ctx context.Context, a Actor, p control.Project) (ProjectInfo, error) {
+	svcs, err := s.ctl(a).Services().ListByProject(ctx, p.OrgID, p.ID)
 	return ProjectInfo{Project: p, ServiceCount: len(svcs)}, err
 }
 
@@ -32,13 +33,13 @@ func (s *Service) ListProjects(ctx context.Context, a Actor, orgID control.ID) (
 	if _, err := s.member(ctx, a, orgID, control.RoleViewer); err != nil {
 		return nil, err
 	}
-	ps, err := s.store.Projects().List(ctx, orgID)
+	ps, err := s.ctl(a).Projects().List(ctx, orgID)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ProjectInfo, len(ps))
 	for i, p := range ps {
-		if out[i], err = s.projectInfo(ctx, p); err != nil {
+		if out[i], err = s.projectInfo(ctx, a, p); err != nil {
 			return nil, err
 		}
 	}
@@ -69,7 +70,7 @@ func (s *Service) CreateProject(ctx context.Context, a Actor, orgID control.ID, 
 		return ProjectInfo{}, err
 	}
 	p := control.Project{ID: control.NewID(), OrgID: orgID, Name: name, Slug: control.Slugify(name), Description: description, CreatedAt: s.now()}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		existing, err := tx.Projects().List(ctx, orgID)
 		if err != nil {
 			return err
@@ -92,7 +93,7 @@ func (s *Service) GetProject(ctx context.Context, a Actor, orgID, projectID cont
 	if err != nil {
 		return ProjectInfo{}, err
 	}
-	return s.projectInfo(ctx, p)
+	return s.projectInfo(ctx, a, p)
 }
 
 func (s *Service) UpdateProject(ctx context.Context, a Actor, orgID, projectID control.ID, name, description *string) (ProjectInfo, error) {
@@ -111,7 +112,7 @@ func (s *Service) UpdateProject(ctx context.Context, a Actor, orgID, projectID c
 	if err != nil {
 		return ProjectInfo{}, err
 	}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		var err error
 		if p, err = tx.Projects().Update(ctx, orgID, projectID, control.ProjectUpdate{Name: &n, Description: &d}); err != nil {
 			return err
@@ -121,7 +122,7 @@ func (s *Service) UpdateProject(ctx context.Context, a Actor, orgID, projectID c
 	if err != nil {
 		return ProjectInfo{}, err
 	}
-	return s.projectInfo(ctx, p)
+	return s.projectInfo(ctx, a, p)
 }
 
 func (s *Service) DeleteProject(ctx context.Context, a Actor, orgID, projectID control.ID, confirm string) error {
@@ -132,7 +133,7 @@ func (s *Service) DeleteProject(ctx context.Context, a Actor, orgID, projectID c
 	if confirm != p.Slug {
 		return field("confirm", "type the project's slug, "+p.Slug+", to confirm")
 	}
-	return s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	return s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if err := tx.Projects().Delete(ctx, orgID, projectID); err != nil {
 			return err
 		}
@@ -172,13 +173,13 @@ func integration(language, framework string) (control.Integration, error) {
 	return control.Integration{Language: language, Framework: framework, SDKName: sdk, SDKVersion: version}, nil
 }
 
-func (s *Service) serviceInfo(ctx context.Context, svc control.Service) (ServiceInfo, error) {
-	envs, err := s.store.Environments().ListByService(ctx, svc.OrgID, svc.ID)
+func (s *Service) serviceInfo(ctx context.Context, a Actor, svc control.Service) (ServiceInfo, error) {
+	envs, err := s.ctl(a).Environments().ListByService(ctx, svc.OrgID, svc.ID)
 	if err != nil {
 		return ServiceInfo{}, err
 	}
 	info := []ServiceInfo{{Service: svc, Environments: envs}}
-	err = s.lastSeen(ctx, svc.OrgID, info)
+	err = s.lastSeen(ctx, a, svc.OrgID, info)
 	return info[0], err
 }
 
@@ -186,13 +187,13 @@ func (s *Service) ListServices(ctx context.Context, a Actor, orgID, projectID co
 	if _, _, err := s.project(ctx, a, orgID, projectID, control.RoleViewer); err != nil {
 		return nil, err
 	}
-	svcs, err := s.store.Services().ListByProject(ctx, orgID, projectID)
+	svcs, err := s.ctl(a).Services().ListByProject(ctx, orgID, projectID)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ServiceInfo, len(svcs))
 	for i, svc := range svcs {
-		if out[i], err = s.serviceInfo(ctx, svc); err != nil {
+		if out[i], err = s.serviceInfo(ctx, a, svc); err != nil {
 			return nil, err
 		}
 	}
@@ -241,7 +242,7 @@ func (s *Service) CreateService(ctx context.Context, a Actor, orgID, projectID c
 			envs = append(envs, control.Environment{ID: control.NewID(), OrgID: orgID, ProjectID: projectID, ServiceID: svc.ID, Name: e, CreatedAt: now})
 		}
 	}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		existing, err := tx.Services().ListByProject(ctx, orgID, projectID)
 		if err != nil {
 			return err
@@ -264,7 +265,7 @@ func (s *Service) GetService(ctx context.Context, a Actor, orgID, projectID, ser
 	if err != nil {
 		return ServiceInfo{}, err
 	}
-	return s.serviceInfo(ctx, svc)
+	return s.serviceInfo(ctx, a, svc)
 }
 
 func (s *Service) UpdateService(ctx context.Context, a Actor, orgID, projectID, serviceID control.ID, description, language, framework *string) (ServiceInfo, error) {
@@ -294,7 +295,7 @@ func (s *Service) UpdateService(ctx context.Context, a Actor, orgID, projectID, 
 		}
 		upd.Integration = &integ
 	}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		var err error
 		if svc, err = tx.Services().Update(ctx, orgID, serviceID, upd); err != nil {
 			return err
@@ -304,7 +305,7 @@ func (s *Service) UpdateService(ctx context.Context, a Actor, orgID, projectID, 
 	if err != nil {
 		return ServiceInfo{}, err
 	}
-	return s.serviceInfo(ctx, svc)
+	return s.serviceInfo(ctx, a, svc)
 }
 
 func (s *Service) DeleteService(ctx context.Context, a Actor, orgID, projectID, serviceID control.ID) error {
@@ -312,7 +313,7 @@ func (s *Service) DeleteService(ctx context.Context, a Actor, orgID, projectID, 
 	if err != nil {
 		return err
 	}
-	return s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	return s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if err := tx.Services().Delete(ctx, orgID, serviceID); err != nil {
 			return err
 		}
@@ -326,7 +327,7 @@ func (s *Service) ListEnvironments(ctx context.Context, a Actor, orgID, projectI
 	if _, _, err := s.service(ctx, a, orgID, projectID, serviceID, control.RoleViewer); err != nil {
 		return nil, err
 	}
-	return s.store.Environments().ListByService(ctx, orgID, serviceID)
+	return s.ctl(a).Environments().ListByService(ctx, orgID, serviceID)
 }
 
 func (s *Service) CreateEnvironment(ctx context.Context, a Actor, orgID, projectID, serviceID control.ID, name string) (control.Environment, error) {
@@ -339,7 +340,7 @@ func (s *Service) CreateEnvironment(ctx context.Context, a Actor, orgID, project
 		return control.Environment{}, field("name", "use letters, digits and dashes, such as staging")
 	}
 	e := control.Environment{ID: control.NewID(), OrgID: orgID, ProjectID: projectID, ServiceID: serviceID, Name: name, CreatedAt: s.now()}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		existing, err := tx.Environments().ListByService(ctx, orgID, serviceID)
 		if err != nil {
 			return err
@@ -362,7 +363,7 @@ func (s *Service) DeleteEnvironment(ctx context.Context, a Actor, orgID, project
 	if err != nil {
 		return err
 	}
-	return s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	return s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		e, err := tx.Environments().Get(ctx, orgID, envID)
 		if err != nil || e.ServiceID != serviceID {
 			return notFound("environment")
@@ -394,15 +395,15 @@ type CreatedKey struct {
 	Secret string
 }
 
-func (s *Service) keyNames(ctx context.Context, orgID, projectID control.ID) (map[control.ID]string, map[control.ID]string, error) {
+func (s *Service) keyNames(ctx context.Context, a Actor, orgID, projectID control.ID) (map[control.ID]string, map[control.ID]string, error) {
 	svcNames, envNames := map[control.ID]string{}, map[control.ID]string{}
-	svcs, err := s.store.Services().ListByProject(ctx, orgID, projectID)
+	svcs, err := s.ctl(a).Services().ListByProject(ctx, orgID, projectID)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, svc := range svcs {
 		svcNames[svc.ID] = svc.Name
-		envs, err := s.store.Environments().ListByService(ctx, orgID, svc.ID)
+		envs, err := s.ctl(a).Environments().ListByService(ctx, orgID, svc.ID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -419,11 +420,11 @@ func (s *Service) ListKeys(ctx context.Context, a Actor, orgID, projectID, servi
 	if _, _, err := s.project(ctx, a, orgID, projectID, control.RoleViewer); err != nil {
 		return nil, err
 	}
-	keys, err := s.store.APIKeys().ListByProject(ctx, orgID, projectID)
+	keys, err := s.ctl(a).APIKeys().ListByProject(ctx, orgID, projectID)
 	if err != nil {
 		return nil, err
 	}
-	svcNames, envNames, err := s.keyNames(ctx, orgID, projectID)
+	svcNames, envNames, err := s.keyNames(ctx, a, orgID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -479,7 +480,7 @@ func (s *Service) CreateKey(ctx context.Context, a Actor, orgID, projectID, serv
 	if err != nil {
 		return CreatedKey{}, err
 	}
-	env, err := s.store.Environments().Get(ctx, orgID, in.EnvironmentID)
+	env, err := s.ctl(a).Environments().Get(ctx, orgID, in.EnvironmentID)
 	if err != nil || env.ServiceID != serviceID {
 		return CreatedKey{}, field("environment_id", "choose one of this service's environments")
 	}
@@ -511,7 +512,7 @@ func (s *Service) mintKey(ctx context.Context, a Actor, svc control.Service, env
 	secret, hash, prefix := newSecret(kind)
 	k := control.APIKey{ID: control.NewID(), OrgID: svc.OrgID, ProjectID: svc.ProjectID, ServiceID: svc.ID, EnvironmentID: env.ID,
 		Hash: hash, Prefix: prefix, Name: name, Kind: kind, AllowedOrigins: origins, CreatedBy: a.User.ID, CreatedByName: a.User.Name, CreatedAt: s.now()}
-	err := s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err := s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if err := tx.APIKeys().Create(ctx, k); err != nil {
 			return err
 		}
@@ -527,11 +528,16 @@ func (s *Service) mintKey(ctx context.Context, a Actor, svc control.Service, env
 	if err != nil {
 		return CreatedKey{}, err
 	}
+	if s.multiOwner && s.platform != nil && a.OwnerID != "" {
+		_ = s.platform.APIKeyRoutes().Upsert(ctx, platform.APIKeyRoute{
+			Hash: hash, OwnerID: a.OwnerID, KeyID: k.ID, CreatedAt: k.CreatedAt,
+		})
+	}
 	return CreatedKey{Key: KeyInfo{APIKey: k, Service: svc.Name, Environment: env.Name}, Secret: secret}, nil
 }
 
-func (s *Service) projectKey(ctx context.Context, orgID, projectID, keyID control.ID) (control.APIKey, error) {
-	k, err := s.store.APIKeys().Get(ctx, orgID, keyID)
+func (s *Service) projectKey(ctx context.Context, a Actor, orgID, projectID, keyID control.ID) (control.APIKey, error) {
+	k, err := s.ctl(a).APIKeys().Get(ctx, orgID, keyID)
 	if err == nil && k.ProjectID != projectID {
 		err = control.ErrNotFound
 	}
@@ -542,12 +548,12 @@ func (s *Service) RevokeKey(ctx context.Context, a Actor, orgID, projectID, keyI
 	if _, _, err := s.project(ctx, a, orgID, projectID, control.RoleAdmin); err != nil {
 		return KeyInfo{}, err
 	}
-	k, err := s.projectKey(ctx, orgID, projectID, keyID)
+	k, err := s.projectKey(ctx, a, orgID, projectID, keyID)
 	if err != nil {
 		return KeyInfo{}, err
 	}
 	if !k.Revoked() {
-		err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+		err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 			if err := tx.APIKeys().Revoke(ctx, orgID, keyID, s.now()); err != nil {
 				return err
 			}
@@ -556,12 +562,15 @@ func (s *Service) RevokeKey(ctx context.Context, a Actor, orgID, projectID, keyI
 		if err != nil {
 			return KeyInfo{}, err
 		}
+		if s.multiOwner && s.platform != nil {
+			_ = s.platform.APIKeyRoutes().DeleteByHash(ctx, k.Hash)
+		}
 	}
-	k, err = s.store.APIKeys().Get(ctx, orgID, keyID)
+	k, err = s.ctl(a).APIKeys().Get(ctx, orgID, keyID)
 	if err != nil {
 		return KeyInfo{}, err
 	}
-	svcNames, envNames, err := s.keyNames(ctx, orgID, projectID)
+	svcNames, envNames, err := s.keyNames(ctx, a, orgID, projectID)
 	return KeyInfo{APIKey: k, Service: svcNames[k.ServiceID], Environment: envNames[k.EnvironmentID]}, err
 }
 
@@ -572,7 +581,7 @@ func (s *Service) RotateKey(ctx context.Context, a Actor, orgID, projectID, keyI
 	if _, _, err := s.project(ctx, a, orgID, projectID, control.RoleAdmin); err != nil {
 		return CreatedKey{}, err
 	}
-	old, err := s.projectKey(ctx, orgID, projectID, keyID)
+	old, err := s.projectKey(ctx, a, orgID, projectID, keyID)
 	if err != nil {
 		return CreatedKey{}, err
 	}
@@ -585,11 +594,11 @@ func (s *Service) RotateKey(ctx context.Context, a Actor, orgID, projectID, keyI
 			return CreatedKey{}, field("service_id", "choose the service and environment this legacy key should belong to")
 		}
 	}
-	svc, err := s.store.Services().Get(ctx, orgID, serviceID)
+	svc, err := s.ctl(a).Services().Get(ctx, orgID, serviceID)
 	if err != nil || svc.ProjectID != projectID {
 		return CreatedKey{}, field("service_id", "choose a service in this project")
 	}
-	env, err := s.store.Environments().Get(ctx, orgID, envID)
+	env, err := s.ctl(a).Environments().Get(ctx, orgID, envID)
 	if err != nil || env.ServiceID != svc.ID {
 		return CreatedKey{}, field("environment_id", "choose one of the service's environments")
 	}
@@ -612,7 +621,7 @@ type RuleInput struct {
 	Enabled        bool
 }
 
-func (s *Service) checkRule(ctx context.Context, orgID, projectID control.ID, in RuleInput) (RuleInput, error) {
+func (s *Service) checkRule(ctx context.Context, a Actor, orgID, projectID control.ID, in RuleInput) (RuleInput, error) {
 	fields := map[string]string{}
 	in.Name = strings.TrimSpace(in.Name)
 	if runes(in.Name) < 2 || runes(in.Name) > 120 {
@@ -644,13 +653,13 @@ func (s *Service) checkRule(ctx context.Context, orgID, projectID control.ID, in
 		fields["environment"] = "use an environment name such as production"
 	}
 	if in.ServiceID != "" {
-		if svc, err := s.store.Services().Get(ctx, orgID, in.ServiceID); err != nil || svc.ProjectID != projectID {
+		if svc, err := s.ctl(a).Services().Get(ctx, orgID, in.ServiceID); err != nil || svc.ProjectID != projectID {
 			fields["service_id"] = "choose a service in this project"
 		}
 	}
 	var dests []control.ID
 	for _, id := range in.DestinationIDs {
-		if _, err := s.store.Destinations().Get(ctx, orgID, id); err != nil {
+		if _, err := s.ctl(a).Destinations().Get(ctx, orgID, id); err != nil {
 			fields["destination_ids"] = "choose destinations of this organization"
 		} else if !slices.Contains(dests, id) {
 			dests = append(dests, id)
@@ -667,20 +676,20 @@ func (s *Service) ListRules(ctx context.Context, a Actor, orgID, projectID contr
 	if _, _, err := s.project(ctx, a, orgID, projectID, control.RoleViewer); err != nil {
 		return nil, err
 	}
-	return s.store.AlertRules().ListByProject(ctx, orgID, projectID)
+	return s.ctl(a).AlertRules().ListByProject(ctx, orgID, projectID)
 }
 
 func (s *Service) CreateRule(ctx context.Context, a Actor, orgID, projectID control.ID, in RuleInput) (control.AlertRule, error) {
 	if _, _, err := s.project(ctx, a, orgID, projectID, control.RoleMember); err != nil {
 		return control.AlertRule{}, err
 	}
-	in, err := s.checkRule(ctx, orgID, projectID, in)
+	in, err := s.checkRule(ctx, a, orgID, projectID, in)
 	if err != nil {
 		return control.AlertRule{}, err
 	}
 	r := control.AlertRule{ID: control.NewID(), OrgID: orgID, ProjectID: projectID, Name: in.Name, Type: in.Type, ServiceID: in.ServiceID, Environment: in.Environment,
 		Threshold: in.Threshold, WindowMinutes: in.WindowMinutes, Severity: in.Severity, DestinationIDs: in.DestinationIDs, Enabled: in.Enabled, CreatedAt: s.now()}
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if err := tx.AlertRules().Create(ctx, r); err != nil {
 			return fromStore(err, "alert rule", nil)
 		}
@@ -689,8 +698,8 @@ func (s *Service) CreateRule(ctx context.Context, a Actor, orgID, projectID cont
 	return r, err
 }
 
-func (s *Service) rule(ctx context.Context, orgID, projectID, ruleID control.ID) (control.AlertRule, error) {
-	r, err := s.store.AlertRules().Get(ctx, orgID, ruleID)
+func (s *Service) rule(ctx context.Context, a Actor, orgID, projectID, ruleID control.ID) (control.AlertRule, error) {
+	r, err := s.ctl(a).AlertRules().Get(ctx, orgID, ruleID)
 	if err == nil && r.ProjectID != projectID {
 		err = control.ErrNotFound
 	}
@@ -702,20 +711,20 @@ func (s *Service) UpdateRule(ctx context.Context, a Actor, orgID, projectID, rul
 	if _, _, err := s.project(ctx, a, orgID, projectID, control.RoleMember); err != nil {
 		return control.AlertRule{}, err
 	}
-	r, err := s.rule(ctx, orgID, projectID, ruleID)
+	r, err := s.rule(ctx, a, orgID, projectID, ruleID)
 	if err != nil {
 		return control.AlertRule{}, err
 	}
 	in := RuleInput{Name: r.Name, Type: r.Type, ServiceID: r.ServiceID, Environment: r.Environment, Threshold: r.Threshold,
 		WindowMinutes: r.WindowMinutes, Severity: r.Severity, DestinationIDs: r.DestinationIDs, Enabled: r.Enabled}
 	change(&in)
-	if in, err = s.checkRule(ctx, orgID, projectID, in); err != nil {
+	if in, err = s.checkRule(ctx, a, orgID, projectID, in); err != nil {
 		return control.AlertRule{}, err
 	}
 	r.Name, r.Type, r.ServiceID, r.Environment, r.Threshold = in.Name, in.Type, in.ServiceID, in.Environment, in.Threshold
 	r.WindowMinutes, r.Severity, r.DestinationIDs, r.Enabled = in.WindowMinutes, in.Severity, in.DestinationIDs, in.Enabled
 	var out control.AlertRule
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err = s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		var err error
 		if out, err = tx.AlertRules().Update(ctx, r); err != nil {
 			return fromStore(err, "alert rule", nil)
@@ -729,11 +738,11 @@ func (s *Service) DeleteRule(ctx context.Context, a Actor, orgID, projectID, rul
 	if _, _, err := s.project(ctx, a, orgID, projectID, control.RoleMember); err != nil {
 		return err
 	}
-	r, err := s.rule(ctx, orgID, projectID, ruleID)
+	r, err := s.rule(ctx, a, orgID, projectID, ruleID)
 	if err != nil {
 		return err
 	}
-	return s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	return s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if err := tx.AlertRules().Delete(ctx, orgID, ruleID); err != nil {
 			return err
 		}
@@ -754,7 +763,7 @@ func (s *Service) IssueStates(ctx context.Context, a Actor, orgID, projectID con
 	if len(fingerprints) > 500 {
 		return nil, field("fingerprint", "at most 500 at a time")
 	}
-	return s.store.IssueStates().List(ctx, orgID, projectID, fingerprints)
+	return s.ctl(a).IssueStates().List(ctx, orgID, projectID, fingerprints)
 }
 
 func (s *Service) SetIssueState(ctx context.Context, a Actor, orgID, projectID control.ID, fingerprint string, status control.IssueStatus, assigneeID control.ID) (control.IssueState, error) {
@@ -768,14 +777,14 @@ func (s *Service) SetIssueState(ctx context.Context, a Actor, orgID, projectID c
 		return control.IssueState{}, field("status", "choose unresolved, resolved or ignored")
 	}
 	if assigneeID != "" {
-		if _, err := s.store.Members().Get(ctx, orgID, assigneeID); errors.Is(err, control.ErrNotFound) {
+		if _, err := s.ctl(a).Members().Get(ctx, orgID, assigneeID); errors.Is(err, control.ErrNotFound) {
 			return control.IssueState{}, field("assignee_id", "the assignee must be a member of the organization")
 		} else if err != nil {
 			return control.IssueState{}, err
 		}
 	}
 	st := control.IssueState{OrgID: orgID, ProjectID: projectID, Fingerprint: fingerprint, Status: status, AssigneeID: assigneeID, UpdatedBy: a.User.ID, UpdatedAt: s.now()}
-	err := s.store.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+	err := s.ctl(a).WithTx(ctx, func(ctx context.Context, tx control.Store) error {
 		if err := tx.IssueStates().Put(ctx, st); err != nil {
 			return err
 		}

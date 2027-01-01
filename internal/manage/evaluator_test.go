@@ -151,7 +151,7 @@ func TestEvaluatorOpensNotifiesAndResolves(t *testing.T) {
 	}
 
 	// History and rule state come from the incident.
-	hist, err := e.svc.alertHistory(t.Context(), e.rule.OrgID, e.rule.ProjectID, TimeRange{From: e.clk.now().Add(-time.Hour), To: e.clk.now()})
+	hist, err := e.svc.alertHistory(t.Context(), Actor{}, e.rule.OrgID, e.rule.ProjectID, TimeRange{From: e.clk.now().Add(-time.Hour), To: e.clk.now()})
 	if err != nil || len(hist) != 1 || !hist[0].Firing || hist[0].ID != incs[0].ID {
 		t.Errorf("history = %+v, %v", hist, err)
 	}

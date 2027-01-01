@@ -33,11 +33,11 @@ func (s *Service) ruleNow(ctx context.Context, rule control.AlertRule, now time.
 	var events []AlertEvent
 	switch rule.Type {
 	case control.AlertCriticalError:
-		events, err = s.crashAlerts(ctx, rule, r, now)
+		events, err = s.crashAlerts(ctx, Actor{}, rule, r, now)
 	case control.AlertAvailability:
-		events, err = s.silenceAlerts(ctx, rule, r, now)
+		events, err = s.silenceAlerts(ctx, Actor{}, rule, r, now)
 	case control.AlertErrorRate, control.AlertLatency:
-		events, err = s.requestAlerts(ctx, rule, r, now)
+		events, err = s.requestAlerts(ctx, Actor{}, rule, r, now)
 	}
 	if err != nil {
 		return false, "", time.Time{}, err
@@ -64,6 +64,37 @@ func (s *Service) ruleNow(ctx context.Context, rule control.AlertRule, now time.
 // evaluated is logged and skipped; the error is for storage failures that
 // stop the round.
 func (s *Service) EvaluateAlerts(ctx context.Context) error {
+	if s.multiOwner && s.platform != nil && s.owners != nil {
+		owners, err := s.platform.Owners().List(ctx)
+		if err != nil {
+			return fmt.Errorf("list owners: %w", err)
+		}
+		for _, o := range owners {
+			ctl, err := s.owners.Control(ctx, o.OwnerUserID)
+			if err != nil {
+				s.logger.Warn("opening owner control for alerts failed", "owner_id", o.OwnerUserID, "error", err)
+				continue
+			}
+			tel, err := s.owners.Telemetry(ctx, o.OwnerUserID)
+			if err != nil {
+				s.logger.Warn("opening owner telemetry for alerts failed", "owner_id", o.OwnerUserID, "error", err)
+				continue
+			}
+			sub := *s
+			sub.store = ctl
+			sub.telemetry = tel
+			sub.signals = tel
+			sub.events = tel
+			if err := sub.evaluateAlertsOne(ctx); err != nil {
+				s.logger.Warn("alert evaluation failed for owner", "owner_id", o.OwnerUserID, "error", err)
+			}
+		}
+		return nil
+	}
+	return s.evaluateAlertsOne(ctx)
+}
+
+func (s *Service) evaluateAlertsOne(ctx context.Context) error {
 	now := s.now()
 	rules, err := s.store.AlertRules().ListEnabled(ctx)
 	if err != nil {
@@ -217,11 +248,21 @@ func (s *Service) RunAlertEvaluator(ctx context.Context, interval time.Duration,
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		ok, err := s.store.Leases().Acquire(ctx, alertLease, holder, 3*interval, s.now())
-		switch {
-		case err != nil && ctx.Err() == nil:
-			s.logger.Warn("taking the alert evaluator lease failed", "error", err)
-		case ok:
+		run := false
+		// Multi-owner mode has no shared control store; EvaluateAlerts walks
+		// each owner DB. Also guard a nil store so startup cannot panic.
+		if s.multiOwner || s.store == nil {
+			run = true
+		} else {
+			ok, err := s.store.Leases().Acquire(ctx, alertLease, holder, 3*interval, s.now())
+			switch {
+			case err != nil && ctx.Err() == nil:
+				s.logger.Warn("taking the alert evaluator lease failed", "error", err)
+			case ok:
+				run = true
+			}
+		}
+		if run {
 			rctx, cancel := context.WithTimeout(ctx, max(interval, 30*time.Second))
 			if err := s.EvaluateAlerts(rctx); err != nil && ctx.Err() == nil {
 				s.logger.Error("alert evaluation failed", "error", err)
@@ -245,7 +286,7 @@ func (s *Service) FiringRules(ctx context.Context, a Actor, orgID, projectID con
 		return map[control.ID]bool{}, nil
 	}
 	now := s.now()
-	open, err := s.store.AlertIncidents().ListByProject(ctx, orgID, projectID, now, now.Add(time.Nanosecond), 1000)
+	open, err := s.ctl(a).AlertIncidents().ListByProject(ctx, orgID, projectID, now, now.Add(time.Nanosecond), 1000)
 	if err != nil {
 		return nil, err
 	}
@@ -259,8 +300,8 @@ func (s *Service) FiringRules(ctx context.Context, a Actor, orgID, projectID con
 }
 
 // incidentHistory is alert history as the evaluator recorded it.
-func (s *Service) incidentHistory(ctx context.Context, orgID, projectID control.ID, r TimeRange) ([]AlertEvent, error) {
-	list, err := s.store.AlertIncidents().ListByProject(ctx, orgID, projectID, r.From, r.To, 500)
+func (s *Service) incidentHistory(ctx context.Context, a Actor, orgID, projectID control.ID, r TimeRange) ([]AlertEvent, error) {
+	list, err := s.ctl(a).AlertIncidents().ListByProject(ctx, orgID, projectID, r.From, r.To, 500)
 	if err != nil {
 		return nil, err
 	}

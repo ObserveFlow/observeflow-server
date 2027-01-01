@@ -34,7 +34,7 @@ func TestSilenceAlerts(t *testing.T) {
 	for m := 59; m >= 40; m-- {
 		report(m)
 	}
-	got, err := s.silenceAlerts(context.Background(), rule, TimeRange{From: now.Add(-3 * time.Hour), To: now}, now)
+	got, err := s.silenceAlerts(context.Background(), Actor{}, rule, TimeRange{From: now.Add(-3 * time.Hour), To: now}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestSilenceAlerts(t *testing.T) {
 	}
 
 	// A range after the closed gap only sees the open one.
-	got, err = s.silenceAlerts(context.Background(), rule, TimeRange{From: now.Add(-50 * time.Minute), To: now}, now)
+	got, err = s.silenceAlerts(context.Background(), Actor{}, rule, TimeRange{From: now.Add(-50 * time.Minute), To: now}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestSilenceAlerts(t *testing.T) {
 
 	// A scope that never reported has nothing to compare with.
 	rule.ServiceID = "other"
-	if got, _ := s.silenceAlerts(context.Background(), rule, TimeRange{From: now.Add(-3 * time.Hour), To: now}, now); len(got) != 0 {
+	if got, _ := s.silenceAlerts(context.Background(), Actor{}, rule, TimeRange{From: now.Add(-3 * time.Hour), To: now}, now); len(got) != 0 {
 		t.Errorf("silent scope = %+v", got)
 	}
 }
@@ -101,7 +101,7 @@ func TestRequestAlerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	rule := control.AlertRule{ID: "r", OrgID: "o1", ProjectID: "p1", Name: "Errors", Type: control.AlertErrorRate, Threshold: 10, WindowMinutes: 10, Severity: control.AlertCritical, Enabled: true}
-	got, err := s.requestAlerts(context.Background(), rule, TimeRange{From: now.Add(-time.Hour), To: now}, now)
+	got, err := s.requestAlerts(context.Background(), Actor{}, rule, TimeRange{From: now.Add(-time.Hour), To: now}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestRequestAlerts(t *testing.T) {
 		t.Errorf("alert = %+v", a)
 	}
 	rule.Threshold = 50
-	if got, _ := s.requestAlerts(context.Background(), rule, TimeRange{From: now.Add(-time.Hour), To: now}, now); len(got) != 0 {
+	if got, _ := s.requestAlerts(context.Background(), Actor{}, rule, TimeRange{From: now.Add(-time.Hour), To: now}, now); len(got) != 0 {
 		t.Errorf("alerts above a higher threshold = %+v", got)
 	}
 }

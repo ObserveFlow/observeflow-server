@@ -30,6 +30,13 @@ const (
 	StorageDevLog  = "devlog"
 	// StorageMemory keeps the control plane in process memory; development only.
 	StorageMemory = "memory"
+	// StorageClickHouse is reserved for a future telemetry adapter.
+	StorageClickHouse = "clickhouse"
+
+	// SignupSingle allows only one owner installation (default).
+	SignupSingle = "single"
+	// SignupMultiple allows many owner installations, each with its own database.
+	SignupMultiple = "multiple"
 )
 
 type Config struct {
@@ -42,6 +49,7 @@ type Config struct {
 	Redaction   Redaction  `json:"redaction"`
 	APIKeys     []APIKey   `json:"api_keys"`
 	Storage     Storage    `json:"storage"`
+	Signup      Signup     `json:"signup"`
 	Auth        Auth       `json:"auth"`
 	Management  Management `json:"management"`
 	Mail        Mail       `json:"mail"`
@@ -50,6 +58,14 @@ type Config struct {
 
 	// Warnings lists deprecated settings found by Parse. They still work.
 	Warnings []string `json:"-"`
+}
+
+// Signup configures whether new owner installations may register.
+type Signup struct {
+	// Mode is "single" (default) or "multiple". Only applies when multi-owner
+	// database templates are configured; compat (static database) installs
+	// always behave as a single installation.
+	Mode string `json:"mode"`
 }
 
 type Server struct {
@@ -114,8 +130,9 @@ type APIKey struct {
 	SHA256  string `json:"sha256"`
 }
 
-// Storage has two parts: telemetry (events) and the control plane (users,
-// organizations, projects, API keys...). See docs/control_plane_storage.md.
+// Storage has three parts in multi-owner mode: platform (central users and
+// owner registry), per-owner control plane, and per-owner telemetry.
+// See docs/control_plane_storage.md and docs/multi_owner_storage.md.
 //
 // Configs written for v1 put the telemetry settings directly under storage
 // ("type", "mongodb", "retention_days"). That layout is still accepted, with a
@@ -126,9 +143,18 @@ type Storage struct {
 	// leaves it out, Parse fills it in: the telemetry MongoDB settings, or
 	// the memory type when telemetry is devlog.
 	Control *ControlStorage `json:"control"`
+	// Platform holds installation-wide users, sessions and owner registry when
+	// multi-owner database templates are enabled. Nil in compat (single-DB) mode.
+	Platform *PlatformStorage `json:"platform"`
 
 	// LegacyLayout is true when the file used the v1 layout.
 	LegacyLayout bool `json:"-"`
+}
+
+// PlatformStorage is the central registry for multi-owner installs.
+type PlatformStorage struct {
+	Type    string         `json:"type"`
+	MongoDB ControlMongoDB `json:"mongodb"`
 }
 
 type TelemetryStorage struct {
@@ -150,12 +176,18 @@ type ControlStorage struct {
 // replica set. An empty URI or Database defaults to the telemetry one. When both
 // URIs are equal the two stores share one client, configured by the
 // telemetry settings, so ConnectTimeout and MaxPoolSize here are then unused.
+//
+// When DatabaseTemplate is set (must contain "{owner_id}"), each owner
+// installation uses its own database and Database is unused at runtime.
 type ControlMongoDB struct {
-	URI            string   `json:"uri"`
-	Database       string   `json:"database"`
-	WriteConcern   string   `json:"write_concern"`
-	ConnectTimeout Duration `json:"connect_timeout"`
-	MaxPoolSize    uint64   `json:"max_pool_size"`
+	URI string `json:"uri"`
+	// Database is the fixed database name in compat (single-install) mode.
+	Database string `json:"database"`
+	// DatabaseTemplate builds per-owner database names, e.g. "{owner_id}_dev".
+	DatabaseTemplate string   `json:"database_template"`
+	WriteConcern     string   `json:"write_concern"`
+	ConnectTimeout   Duration `json:"connect_timeout"`
+	MaxPoolSize      uint64   `json:"max_pool_size"`
 }
 
 // legacyStorage is the v1 layout of the storage block.
@@ -178,7 +210,7 @@ func (s *Storage) UnmarshalJSON(data []byte) error {
 		switch name {
 		case "type", "mongodb", "retention_days":
 			legacy = append(legacy, name)
-		case "telemetry", "control":
+		case "telemetry", "control", "platform":
 			current = append(current, name)
 		default:
 			return fmt.Errorf("unknown field storage.%s", name)
@@ -208,6 +240,13 @@ func (s *Storage) UnmarshalJSON(data []byte) error {
 		}
 		s.Control = &c
 	}
+	if raw, ok := fields["platform"]; ok {
+		p := DefaultPlatformStorage()
+		if err := decodeStrict(raw, &p); err != nil {
+			return fmt.Errorf("storage.platform: %w", err)
+		}
+		s.Platform = &p
+	}
 	return nil
 }
 
@@ -218,9 +257,12 @@ func decodeStrict(data []byte, v any) error {
 }
 
 type MongoDB struct {
-	URI        string `json:"uri"`
-	Database   string `json:"database"`
-	Collection string `json:"collection"`
+	URI      string `json:"uri"`
+	Database string `json:"database"`
+	// DatabaseTemplate builds per-owner database names when multi-owner mode
+	// is enabled, e.g. "{owner_id}_dev". When set, Database is unused at runtime.
+	DatabaseTemplate string `json:"database_template"`
+	Collection       string `json:"collection"`
 	// WriteConcern is "majority" or a number of nodes such as "1". Writes
 	// always wait for the journal.
 	WriteConcern   string   `json:"write_concern"`
@@ -351,6 +393,7 @@ func Default() Config {
 				RetentionDays: RetentionDays{Error: 90, Warning: 90, Info: 14, Spans: 7, Metrics: 30},
 			},
 		},
+		Signup: Signup{Mode: SignupSingle},
 		Auth: Auth{
 			KeyCacheTTL:            Duration(30 * time.Second),
 			SessionIdleTimeout:     Duration(12 * time.Hour),
@@ -372,6 +415,66 @@ func DefaultControlStorage() ControlStorage {
 			MaxPoolSize:    50,
 		},
 	}
+}
+
+// DefaultPlatformStorage returns the settings storage.platform starts from.
+func DefaultPlatformStorage() PlatformStorage {
+	return PlatformStorage{
+		Type: StorageMongoDB,
+		MongoDB: ControlMongoDB{
+			Database:       "observeflow_platform",
+			WriteConcern:   "majority",
+			ConnectTimeout: Duration(10 * time.Second),
+			MaxPoolSize:    50,
+		},
+	}
+}
+
+// ownerIDPlaceholder is substituted when resolving per-owner database names.
+const ownerIDPlaceholder = "{owner_id}"
+
+// MultiOwnerEnabled reports whether per-owner databases are configured.
+func (c *Config) MultiOwnerEnabled() bool {
+	if c == nil || c.Storage.Control == nil {
+		return false
+	}
+	return strings.Contains(c.Storage.Control.MongoDB.DatabaseTemplate, ownerIDPlaceholder)
+}
+
+// maxOwnerDatabaseNameLen is Atlas's shared-tier limit (self-hosted allows 64).
+// Keep generated names at or under this so the same template works everywhere.
+const maxOwnerDatabaseNameLen = 38
+
+// OwnerDatabaseName builds the database name for an owner from the control
+// plane template. Prefer the name stored on owner_installations at signup.
+//
+// Hyphens are stripped from ownerID before substitution so a UUID v7 plus a
+// short suffix (e.g. "{owner_id}_dev" → 36 bytes) fits Atlas's 38-byte cap.
+func (c *Config) OwnerDatabaseName(ownerID string) string {
+	tmpl := c.Storage.Control.MongoDB.DatabaseTemplate
+	if tmpl == "" {
+		tmpl = c.Storage.Telemetry.MongoDB.DatabaseTemplate
+	}
+	compact := strings.ReplaceAll(ownerID, "-", "")
+	name := strings.ReplaceAll(tmpl, ownerIDPlaceholder, compact)
+	if len(name) > maxOwnerDatabaseNameLen {
+		// Last resort: truncate the compact id inside the template result while
+		// keeping any fixed prefix/suffix from the template.
+		overflow := len(name) - maxOwnerDatabaseNameLen
+		if overflow < len(compact) {
+			compact = compact[:len(compact)-overflow]
+			name = strings.ReplaceAll(tmpl, ownerIDPlaceholder, compact)
+		}
+	}
+	return name
+}
+
+// SignupMode returns the effective signup mode (defaults to single).
+func (c *Config) SignupMode() string {
+	if c != nil && c.Signup.Mode == SignupMultiple {
+		return SignupMultiple
+	}
+	return SignupSingle
 }
 
 // Load reads the JSON file at path over the defaults and validates the
@@ -420,6 +523,9 @@ func ParseWithEnv(data []byte, lookup func(string) (string, bool)) (*Config, err
 // deprecation warnings.
 func (c *Config) resolve() {
 	t := c.Storage.Telemetry
+	if c.Signup.Mode == "" {
+		c.Signup.Mode = SignupSingle
+	}
 	if c.Storage.Control == nil {
 		ctl := DefaultControlStorage()
 		if t.Type == StorageDevLog || t.Type == StorageMemory {
@@ -431,11 +537,33 @@ func (c *Config) resolve() {
 		if ctl.MongoDB.URI == "" && t.Type == StorageMongoDB {
 			ctl.MongoDB.URI = t.MongoDB.URI
 		}
-		if ctl.MongoDB.Database == "" {
+		// Propagate template from telemetry when control leaves it empty.
+		if ctl.MongoDB.DatabaseTemplate == "" && t.Type == StorageMongoDB {
+			ctl.MongoDB.DatabaseTemplate = t.MongoDB.DatabaseTemplate
+		}
+		if ctl.MongoDB.DatabaseTemplate == "" && ctl.MongoDB.Database == "" {
 			ctl.MongoDB.Database = "observeflow"
-			if t.Type == StorageMongoDB {
+			if t.Type == StorageMongoDB && t.MongoDB.Database != "" {
 				ctl.MongoDB.Database = t.MongoDB.Database
 			}
+		}
+	}
+	if c.MultiOwnerEnabled() {
+		if c.Storage.Platform == nil {
+			p := DefaultPlatformStorage()
+			c.Storage.Platform = &p
+		}
+		if p := c.Storage.Platform; p.Type == StorageMongoDB {
+			if p.MongoDB.URI == "" && t.Type == StorageMongoDB {
+				p.MongoDB.URI = t.MongoDB.URI
+			}
+			if p.MongoDB.Database == "" {
+				p.MongoDB.Database = "observeflow_platform"
+			}
+		}
+		// Telemetry inherits the control template when unset.
+		if t.Type == StorageMongoDB && t.MongoDB.DatabaseTemplate == "" {
+			c.Storage.Telemetry.MongoDB.DatabaseTemplate = c.Storage.Control.MongoDB.DatabaseTemplate
 		}
 	}
 	if c.Storage.LegacyLayout {
@@ -544,12 +672,21 @@ func (c *Config) Validate() error {
 		hashes[k.SHA256] = true
 	}
 
+	check(c.Signup.Mode == SignupSingle || c.Signup.Mode == SignupMultiple,
+		`signup.mode must be %q or %q`, SignupSingle, SignupMultiple)
+
 	t := c.Storage.Telemetry
+	multiOwner := c.MultiOwnerEnabled()
 	switch t.Type {
 	case StorageMongoDB:
 		m := t.MongoDB
 		check(m.URI != "", "storage.telemetry.mongodb.uri is required")
-		check(m.Database != "", "storage.telemetry.mongodb.database is required")
+		if multiOwner {
+			check(strings.Contains(m.DatabaseTemplate, ownerIDPlaceholder),
+				`storage.telemetry.mongodb.database_template must contain %q when multi-owner mode is enabled`, ownerIDPlaceholder)
+		} else {
+			check(m.Database != "", "storage.telemetry.mongodb.database is required")
+		}
 		check(m.Collection != "", "storage.telemetry.mongodb.collection is required")
 		check(m.SpansCollection != "" && m.MetricsCollection != "", "storage.telemetry.mongodb.spans_collection and metrics_collection are required")
 		check(m.Collection != m.SpansCollection && m.Collection != m.MetricsCollection && m.SpansCollection != m.MetricsCollection,
@@ -559,8 +696,10 @@ func (c *Config) Validate() error {
 		check(m.MaxPoolSize > 0, "storage.telemetry.mongodb.max_pool_size must be positive")
 	case StorageDevLog, StorageMemory:
 		check(!production, "storage.telemetry.type %q is not allowed when environment is %q", t.Type, Production)
+	case StorageClickHouse:
+		errs = append(errs, errors.New("storage.telemetry.type \"clickhouse\" is not implemented yet; use mongodb"))
 	default:
-		errs = append(errs, fmt.Errorf("storage.telemetry.type must be %q, %q or %q", StorageMongoDB, StorageMemory, StorageDevLog))
+		errs = append(errs, fmt.Errorf("storage.telemetry.type must be %q, %q, %q or %q", StorageMongoDB, StorageMemory, StorageDevLog, StorageClickHouse))
 	}
 	rd := t.RetentionDays
 	check(rd.Error > 0 && rd.Warning > 0 && rd.Info > 0 && rd.Spans > 0 && rd.Metrics > 0,
@@ -571,14 +710,53 @@ func (c *Config) Validate() error {
 		case StorageMongoDB:
 			m := ctl.MongoDB
 			check(m.URI != "", "storage.control.mongodb.uri is required (it defaults to the telemetry uri when telemetry uses mongodb)")
-			check(m.Database != "", "storage.control.mongodb.database is required")
+			if multiOwner {
+				check(strings.Contains(m.DatabaseTemplate, ownerIDPlaceholder),
+					`storage.control.mongodb.database_template must contain %q`, ownerIDPlaceholder)
+			} else {
+				check(m.Database != "", "storage.control.mongodb.database is required")
+			}
 			check(validWriteConcern(m.WriteConcern), `storage.control.mongodb.write_concern must be "majority" or a positive number`)
 			check(m.ConnectTimeout > 0, "storage.control.mongodb.connect_timeout must be positive")
 			check(m.MaxPoolSize > 0, "storage.control.mongodb.max_pool_size must be positive")
 		case StorageMemory:
 			check(!production, "storage.control.type %q is not allowed when environment is %q", StorageMemory, Production)
+			check(!multiOwner, "storage.control.type memory cannot be used with multi-owner database templates")
 		default:
 			errs = append(errs, fmt.Errorf("storage.control.type must be %q or %q", StorageMongoDB, StorageMemory))
+		}
+	}
+
+	if multiOwner {
+		check(c.Storage.Platform != nil, "storage.platform is required when multi-owner database templates are set")
+		if p := c.Storage.Platform; p != nil {
+			switch p.Type {
+			case StorageMongoDB:
+				m := p.MongoDB
+				check(m.URI != "", "storage.platform.mongodb.uri is required (it defaults to the telemetry uri when telemetry uses mongodb)")
+				check(m.Database != "", "storage.platform.mongodb.database is required")
+				check(validWriteConcern(m.WriteConcern), `storage.platform.mongodb.write_concern must be "majority" or a positive number`)
+				check(m.ConnectTimeout > 0, "storage.platform.mongodb.connect_timeout must be positive")
+				check(m.MaxPoolSize > 0, "storage.platform.mongodb.max_pool_size must be positive")
+			case StorageMemory:
+				check(!production, "storage.platform.type %q is not allowed when environment is %q", StorageMemory, Production)
+			default:
+				errs = append(errs, fmt.Errorf("storage.platform.type must be %q or %q", StorageMongoDB, StorageMemory))
+			}
+		}
+	} else if p := c.Storage.Platform; p != nil {
+		switch p.Type {
+		case StorageMongoDB:
+			m := p.MongoDB
+			check(m.URI != "", "storage.platform.mongodb.uri is required")
+			check(m.Database != "", "storage.platform.mongodb.database is required")
+			check(validWriteConcern(m.WriteConcern), `storage.platform.mongodb.write_concern must be "majority" or a positive number`)
+			check(m.ConnectTimeout > 0, "storage.platform.mongodb.connect_timeout must be positive")
+			check(m.MaxPoolSize > 0, "storage.platform.mongodb.max_pool_size must be positive")
+		case StorageMemory:
+			check(!production, "storage.platform.type %q is not allowed when environment is %q", StorageMemory, Production)
+		default:
+			errs = append(errs, fmt.Errorf("storage.platform.type must be %q or %q", StorageMongoDB, StorageMemory))
 		}
 	}
 

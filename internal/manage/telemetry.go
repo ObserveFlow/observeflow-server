@@ -133,13 +133,13 @@ func decodeCursor(c string) (*telemetry.Cursor, error) {
 	return &telemetry.Cursor{Timestamp: time.Unix(0, n).UTC(), EventID: id}, nil
 }
 
-func (s *Service) eventPage(ctx context.Context, q telemetry.Query, cursor string, n int, count bool) (EventPage, error) {
+func (s *Service) eventPage(ctx context.Context, a Actor, q telemetry.Query, cursor string, n int, count bool) (EventPage, error) {
 	after, err := decodeCursor(cursor)
 	if err != nil {
 		return EventPage{}, err
 	}
 	// One extra event tells whether another page exists.
-	items, err := s.telemetry.Events(ctx, q, after, n+1)
+	items, err := s.tel(a).Events(ctx, q, after, n+1)
 	if err != nil {
 		return EventPage{}, err
 	}
@@ -149,7 +149,7 @@ func (s *Service) eventPage(ctx context.Context, q telemetry.Query, cursor strin
 		page.NextCursor = encodeCursor(page.Items[n-1])
 	}
 	if count {
-		if page.Total, err = s.telemetry.Count(ctx, q); err != nil {
+		if page.Total, err = s.tel(a).Count(ctx, q); err != nil {
 			return EventPage{}, err
 		}
 	}
@@ -167,7 +167,7 @@ func (s *Service) Logs(ctx context.Context, a Actor, orgID, projectID control.ID
 	q.Severities = severities(f.Severities)
 	q.Text = strings.TrimSpace(f.Text)
 	q.TraceID, q.SpanID = strings.ToLower(f.TraceID), strings.ToLower(f.SpanID)
-	return s.eventPage(ctx, q, f.Cursor, limit(f.Limit, defaultLogLimit, maxLogLimit), q.Text == "")
+	return s.eventPage(ctx, a, q, f.Cursor, limit(f.Limit, defaultLogLimit, maxLogLimit), q.Text == "")
 }
 
 // Histogram is a set of series sharing time buckets.
@@ -220,7 +220,7 @@ func (s *Service) LogHistogram(ctx context.Context, a Actor, orgID, projectID co
 	q := narrow(base, f.TimeRange, f.Scope)
 	q.Severities = severities(f.Severities)
 	b := bucketing(f.TimeRange, 60)
-	counts, err := s.telemetry.Histogram(ctx, q, b, telemetry.GroupSeverity)
+	counts, err := s.tel(a).Histogram(ctx, q, b, telemetry.GroupSeverity)
 	if err != nil {
 		return Histogram{}, err
 	}
@@ -280,12 +280,12 @@ type IssuePage struct {
 }
 
 // issues builds the issues seen in q's range, with state and lifetime totals.
-func (s *Service) issues(ctx context.Context, q telemetry.Query, r TimeRange) ([]Issue, error) {
+func (s *Service) issues(ctx context.Context, a Actor, q telemetry.Query, r TimeRange) ([]Issue, error) {
 	b := telemetry.Bucketing{Start: r.From, Width: r.To.Sub(r.From) / trendBuckets, Count: trendBuckets}
 	if b.Width <= 0 {
 		b.Width = time.Nanosecond
 	}
-	groups, err := s.telemetry.Issues(ctx, q, b, maxIssueGroups)
+	groups, err := s.tel(a).Issues(ctx, q, b, maxIssueGroups)
 	if err != nil || len(groups) == 0 {
 		return nil, err
 	}
@@ -293,11 +293,11 @@ func (s *Service) issues(ctx context.Context, q telemetry.Query, r TimeRange) ([
 	for i, g := range groups {
 		fps[i] = g.Fingerprint
 	}
-	totals, err := s.telemetry.IssueTotals(ctx, q.OrgID, q.ProjectID, fps)
+	totals, err := s.tel(a).IssueTotals(ctx, q.OrgID, q.ProjectID, fps)
 	if err != nil {
 		return nil, err
 	}
-	states, err := s.issueStates(ctx, q.OrgID, q.ProjectID, fps)
+	states, err := s.issueStates(ctx, a, q.OrgID, q.ProjectID, fps)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +314,7 @@ func (s *Service) issues(ctx context.Context, q telemetry.Query, r TimeRange) ([
 		}
 		if st, ok := states[g.Fingerprint]; ok {
 			it.Status = st.Status
-			if it.Assignee, err = s.assignee(ctx, users, st.AssigneeID); err != nil {
+			if it.Assignee, err = s.assignee(ctx, a, users, st.AssigneeID); err != nil {
 				return nil, err
 			}
 		}
@@ -323,10 +323,10 @@ func (s *Service) issues(ctx context.Context, q telemetry.Query, r TimeRange) ([
 	return out, nil
 }
 
-func (s *Service) issueStates(ctx context.Context, orgID, projectID control.ID, fps []string) (map[string]control.IssueState, error) {
+func (s *Service) issueStates(ctx context.Context, a Actor, orgID, projectID control.ID, fps []string) (map[string]control.IssueState, error) {
 	out := map[string]control.IssueState{}
 	for chunk := range slices.Chunk(fps, 500) {
-		list, err := s.store.IssueStates().List(ctx, orgID, projectID, chunk)
+		list, err := s.ctl(a).IssueStates().List(ctx, orgID, projectID, chunk)
 		if err != nil {
 			return nil, err
 		}
@@ -338,14 +338,14 @@ func (s *Service) issueStates(ctx context.Context, orgID, projectID control.ID, 
 }
 
 // assignee looks up a user once per request; deleted users show as nobody.
-func (s *Service) assignee(ctx context.Context, cache map[control.ID]*control.User, id control.ID) (*control.User, error) {
+func (s *Service) assignee(ctx context.Context, a Actor, cache map[control.ID]*control.User, id control.ID) (*control.User, error) {
 	if id == "" {
 		return nil, nil
 	}
 	if u, ok := cache[id]; ok {
 		return u, nil
 	}
-	u, err := s.store.Users().Get(ctx, id)
+	u, err := s.ctl(a).Users().Get(ctx, id)
 	if errors.Is(err, control.ErrNotFound) {
 		cache[id] = nil
 		return nil, nil
@@ -369,7 +369,7 @@ func (s *Service) Issues(ctx context.Context, a Actor, orgID, projectID control.
 			return IssuePage{}, field("cursor", "invalid cursor; use the next_cursor of the previous page")
 		}
 	}
-	all, err := s.issues(ctx, narrow(base, f.TimeRange, f.Scope), f.TimeRange)
+	all, err := s.issues(ctx, a, narrow(base, f.TimeRange, f.Scope), f.TimeRange)
 	if err != nil {
 		return IssuePage{}, err
 	}
@@ -410,7 +410,7 @@ func (s *Service) Issue(ctx context.Context, a Actor, orgID, projectID control.I
 	}
 	q := narrow(base, r, Scope{})
 	q.Fingerprint = fingerprint
-	found, err := s.issues(ctx, q, r)
+	found, err := s.issues(ctx, a, q, r)
 	if err != nil {
 		return Issue{}, err
 	}
@@ -418,14 +418,14 @@ func (s *Service) Issue(ctx context.Context, a Actor, orgID, projectID control.I
 		return found[0], nil
 	}
 	// No occurrence in the range: describe it from its latest event.
-	latest, err := s.telemetry.Events(ctx, telemetry.Query{OrgID: orgID, ProjectID: projectID, Fingerprint: fingerprint}, nil, 1)
+	latest, err := s.tel(a).Events(ctx, telemetry.Query{OrgID: orgID, ProjectID: projectID, Fingerprint: fingerprint}, nil, 1)
 	if err != nil {
 		return Issue{}, err
 	}
 	if len(latest) == 0 {
 		return Issue{}, notFound("error")
 	}
-	totals, err := s.telemetry.IssueTotals(ctx, orgID, projectID, []string{fingerprint})
+	totals, err := s.tel(a).IssueTotals(ctx, orgID, projectID, []string{fingerprint})
 	if err != nil {
 		return Issue{}, err
 	}
@@ -436,13 +436,13 @@ func (s *Service) Issue(ctx context.Context, a Actor, orgID, projectID control.I
 		Services: []telemetry.ServiceRef{{ID: e.ServiceID, Name: e.Source.Service}}, Environments: []string{e.Source.Environment},
 		Trend: make([]int64, trendBuckets),
 	}
-	states, err := s.issueStates(ctx, orgID, projectID, []string{fingerprint})
+	states, err := s.issueStates(ctx, a, orgID, projectID, []string{fingerprint})
 	if err != nil {
 		return Issue{}, err
 	}
 	if st, ok := states[fingerprint]; ok {
 		it.Status = st.Status
-		if it.Assignee, err = s.assignee(ctx, map[control.ID]*control.User{}, st.AssigneeID); err != nil {
+		if it.Assignee, err = s.assignee(ctx, a, map[control.ID]*control.User{}, st.AssigneeID); err != nil {
 			return Issue{}, err
 		}
 	}
@@ -465,7 +465,7 @@ func (s *Service) IssueEvents(ctx context.Context, a Actor, orgID, projectID con
 	}
 	q := narrow(base, f.TimeRange, Scope{Environments: f.Environments})
 	q.Fingerprint = fingerprint
-	return s.eventPage(ctx, q, f.Cursor, limit(f.Limit, defaultEventLimit, maxEventLimit), true)
+	return s.eventPage(ctx, a, q, f.Cursor, limit(f.Limit, defaultEventLimit, maxEventLimit), true)
 }
 
 // Event returns one event of the project.
@@ -473,7 +473,7 @@ func (s *Service) Event(ctx context.Context, a Actor, orgID, projectID control.I
 	if _, _, err := s.telemetryQuery(ctx, a, orgID, projectID); err != nil {
 		return event.Event{}, err
 	}
-	e, err := s.telemetry.Event(ctx, orgID, projectID, eventID)
+	e, err := s.tel(a).Event(ctx, orgID, projectID, eventID)
 	if errors.Is(err, telemetry.ErrNotFound) {
 		return event.Event{}, notFound("event")
 	}
@@ -521,18 +521,18 @@ type Overview struct {
 	Alerts         []AlertEvent
 }
 
-func (s *Service) totals(ctx context.Context, q telemetry.Query) (OverviewTotals, error) {
+func (s *Service) totals(ctx context.Context, a Actor, q telemetry.Query) (OverviewTotals, error) {
 	var t OverviewTotals
 	var err error
-	if t.Logs, err = s.telemetry.Count(ctx, q); err != nil {
+	if t.Logs, err = s.tel(a).Count(ctx, q); err != nil {
 		return t, err
 	}
 	eq := q
 	eq.ErrorsOnly = true
-	if t.Errors, err = s.telemetry.Count(ctx, eq); err != nil {
+	if t.Errors, err = s.tel(a).Count(ctx, eq); err != nil {
 		return t, err
 	}
-	err = s.requestTotals(ctx, q, &t)
+	err = s.requestTotals(ctx, a, q, &t)
 	return t, err
 }
 
@@ -544,31 +544,31 @@ func (s *Service) Overview(ctx context.Context, a Actor, orgID, projectID contro
 	}
 	q := narrow(base, r, sc)
 	var o Overview
-	if o.Totals, err = s.totals(ctx, q); err != nil {
+	if o.Totals, err = s.totals(ctx, a, q); err != nil {
 		return o, err
 	}
 	span := r.To.Sub(r.From)
-	if o.Previous, err = s.totals(ctx, narrow(base, TimeRange{From: r.From.Add(-span), To: r.From}, sc)); err != nil {
+	if o.Previous, err = s.totals(ctx, a, narrow(base, TimeRange{From: r.From.Add(-span), To: r.From}, sc)); err != nil {
 		return o, err
 	}
 
 	b := bucketing(r, 48)
 	eq := q
 	eq.ErrorsOnly = true
-	errCounts, err := s.telemetry.Histogram(ctx, eq, b, telemetry.GroupNone)
+	errCounts, err := s.tel(a).Histogram(ctx, eq, b, telemetry.GroupNone)
 	if err != nil {
 		return o, err
 	}
 	o.Errors = Histogram{Start: b.Start, BucketMs: b.Width.Milliseconds(), Buckets: b.Count, Series: []Series{{Name: "errors", Values: orZeros(errCounts[""], b.Count)}}}
-	if o.Requests, err = s.requestSeries(ctx, q, b); err != nil {
+	if o.Requests, err = s.requestSeries(ctx, a, q, b); err != nil {
 		return o, err
 	}
 
-	if o.Health, err = s.health(ctx, q, r); err != nil {
+	if o.Health, err = s.health(ctx, a, q, r); err != nil {
 		return o, err
 	}
 
-	issues, err := s.issues(ctx, q, r)
+	issues, err := s.issues(ctx, a, q, r)
 	if err != nil {
 		return o, err
 	}
@@ -578,7 +578,7 @@ func (s *Service) Overview(ctx context.Context, a Actor, orgID, projectID contro
 	slices.SortStableFunc(issues, func(x, y Issue) int { return y.LastSeen.Compare(x.LastSeen) })
 	o.CriticalIssues = issues[:min(len(issues), 6)]
 
-	alerts, err := s.alertHistory(ctx, orgID, projectID, TimeRange{From: r.To.Add(-7 * 24 * time.Hour), To: r.To})
+	alerts, err := s.alertHistory(ctx, a, orgID, projectID, TimeRange{From: r.To.Add(-7 * 24 * time.Hour), To: r.To})
 	if err != nil {
 		return o, err
 	}
@@ -593,8 +593,8 @@ func orZeros(v []int64, n int) []int64 {
 	return v
 }
 
-func (s *Service) health(ctx context.Context, q telemetry.Query, r TimeRange) ([]ServiceHealth, error) {
-	svcs, err := s.store.Services().ListByProject(ctx, q.OrgID, q.ProjectID)
+func (s *Service) health(ctx context.Context, a Actor, q telemetry.Query, r TimeRange) ([]ServiceHealth, error) {
+	svcs, err := s.ctl(a).Services().ListByProject(ctx, q.OrgID, q.ProjectID)
 	if err != nil {
 		return nil, err
 	}
@@ -602,13 +602,13 @@ func (s *Service) health(ctx context.Context, q telemetry.Query, r TimeRange) ([
 		return len(q.ServiceIDs) > 0 && !slices.Contains(q.ServiceIDs, svc.ID)
 	})
 	whole := telemetry.Bucketing{Start: r.From, Width: max(r.To.Sub(r.From), time.Nanosecond), Count: 1}
-	events, err := s.telemetry.Histogram(ctx, q, whole, telemetry.GroupService)
+	events, err := s.tel(a).Histogram(ctx, q, whole, telemetry.GroupService)
 	if err != nil {
 		return nil, err
 	}
 	eq := q
 	eq.ErrorsOnly = true
-	errs, err := s.telemetry.Histogram(ctx, eq, whole, telemetry.GroupService)
+	errs, err := s.tel(a).Histogram(ctx, eq, whole, telemetry.GroupService)
 	if err != nil {
 		return nil, err
 	}
@@ -616,11 +616,11 @@ func (s *Service) health(ctx context.Context, q telemetry.Query, r TimeRange) ([
 	for i, svc := range svcs {
 		ids[i] = svc.ID
 	}
-	seen, err := s.telemetry.LastSeen(ctx, q.OrgID, ids)
+	seen, err := s.tel(a).LastSeen(ctx, q.OrgID, ids)
 	if err != nil {
 		return nil, err
 	}
-	reqs, err := s.signals.SpanStats(ctx, telemetry.SpanQuery{
+	reqs, err := s.sig(a).SpanStats(ctx, telemetry.SpanQuery{
 		OrgID: q.OrgID, ProjectID: q.ProjectID, From: r.From, To: r.To, ServiceIDs: q.ServiceIDs, Environments: q.Environments, EntryOnly: true,
 	}, whole, telemetry.GroupService)
 	if err != nil {
@@ -658,14 +658,14 @@ func (s *Service) health(ctx context.Context, q telemetry.Query, r TimeRange) ([
 }
 
 // requestSeries counts requests per bucket for each service with traffic.
-func (s *Service) requestSeries(ctx context.Context, q telemetry.Query, b telemetry.Bucketing) ([]Series, error) {
-	stats, err := s.signals.SpanStats(ctx, telemetry.SpanQuery{
+func (s *Service) requestSeries(ctx context.Context, a Actor, q telemetry.Query, b telemetry.Bucketing) ([]Series, error) {
+	stats, err := s.sig(a).SpanStats(ctx, telemetry.SpanQuery{
 		OrgID: q.OrgID, ProjectID: q.ProjectID, From: q.From, To: q.To, ServiceIDs: q.ServiceIDs, Environments: q.Environments, EntryOnly: true,
 	}, b, telemetry.GroupService)
 	if err != nil {
 		return nil, err
 	}
-	svcs, err := s.serviceNames(ctx, q.OrgID, q.ProjectID, q.ServiceIDs)
+	svcs, err := s.serviceNames(ctx, a, q.OrgID, q.ProjectID, q.ServiceIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -703,12 +703,12 @@ func (s *Service) Usage(ctx context.Context, a Actor, orgID control.ID, days int
 	today := s.now().Truncate(24 * time.Hour)
 	b := telemetry.Bucketing{Start: today.AddDate(0, 0, -(days - 1)), Width: 24 * time.Hour, Count: days}
 	q := telemetry.Query{OrgID: orgID, From: b.Start, To: today.Add(24 * time.Hour)}
-	all, err := s.telemetry.Histogram(ctx, q, b, telemetry.GroupNone)
+	all, err := s.tel(a).Histogram(ctx, q, b, telemetry.GroupNone)
 	if err != nil {
 		return nil, err
 	}
 	q.ErrorsOnly = true
-	errs, err := s.telemetry.Histogram(ctx, q, b, telemetry.GroupNone)
+	errs, err := s.tel(a).Histogram(ctx, q, b, telemetry.GroupNone)
 	if err != nil {
 		return nil, err
 	}
@@ -717,10 +717,10 @@ func (s *Service) Usage(ctx context.Context, a Actor, orgID control.ID, days int
 	for i := range out {
 		day := TimeRange{From: b.Start.AddDate(0, 0, i), To: b.Start.AddDate(0, 0, i+1)}
 		u := UsageDay{Date: day.From, Logs: logs[i], Errors: errCounts[i]}
-		if u.Spans, err = s.signals.CountSpans(ctx, telemetry.SpanQuery{OrgID: orgID, From: day.From, To: day.To}); err != nil {
+		if u.Spans, err = s.sig(a).CountSpans(ctx, telemetry.SpanQuery{OrgID: orgID, From: day.From, To: day.To}); err != nil {
 			return nil, err
 		}
-		if u.Metrics, err = s.signals.CountMetrics(ctx, telemetry.MetricQuery{OrgID: orgID, From: day.From, To: day.To}); err != nil {
+		if u.Metrics, err = s.sig(a).CountMetrics(ctx, telemetry.MetricQuery{OrgID: orgID, From: day.From, To: day.To}); err != nil {
 			return nil, err
 		}
 		out[i] = u
@@ -736,14 +736,14 @@ func (s *Service) TestEvent(ctx context.Context, a Actor, orgID, projectID, serv
 	if err != nil {
 		return 0, err
 	}
-	if s.events == nil {
+	if s.evw(a) == nil {
 		return 0, &Error{Kind: KindUnavailable, Code: "unavailable", Message: "this server cannot store events"}
 	}
-	p, err := s.store.Projects().Get(ctx, orgID, projectID)
+	p, err := s.ctl(a).Projects().Get(ctx, orgID, projectID)
 	if err != nil {
 		return 0, fromStore(err, "project", nil)
 	}
-	envs, err := s.store.Environments().ListByService(ctx, orgID, serviceID)
+	envs, err := s.ctl(a).Environments().ListByService(ctx, orgID, serviceID)
 	if err != nil {
 		return 0, err
 	}
@@ -774,19 +774,19 @@ func (s *Service) TestEvent(ctx context.Context, a Actor, orgID, projectID, serv
 		mk(event.SeverityInfo, "Test log from "+svc.Name, ""),
 		mk(event.SeverityError, "Test error from "+svc.Name, "TestError"),
 	}
-	if err := s.events.Process(ctx, events); err != nil {
+	if err := s.evw(a).Process(ctx, events); err != nil {
 		return 0, err
 	}
 	return len(events), nil
 }
 
 // lastSeen adds when each service last reported.
-func (s *Service) lastSeen(ctx context.Context, orgID control.ID, infos []ServiceInfo) error {
+func (s *Service) lastSeen(ctx context.Context, a Actor, orgID control.ID, infos []ServiceInfo) error {
 	ids := make([]string, len(infos))
 	for i, in := range infos {
 		ids[i] = in.ID
 	}
-	seen, err := s.telemetry.LastSeen(ctx, orgID, ids)
+	seen, err := s.tel(a).LastSeen(ctx, orgID, ids)
 	if err != nil {
 		return err
 	}

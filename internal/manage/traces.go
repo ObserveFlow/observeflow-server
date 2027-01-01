@@ -73,7 +73,7 @@ func (s *Service) Traces(ctx context.Context, a Actor, orgID, projectID control.
 		OrgID: orgID, ProjectID: projectID, From: f.From, To: f.To, ServiceIDs: f.ServiceIDs, Environments: f.Environments,
 		Status: f.Status, MinDuration: f.MinDuration, Text: strings.TrimSpace(strings.ToLower(f.Text)),
 	}
-	items, err := s.signals.Traces(ctx, q, after, n+1)
+	items, err := s.sig(a).Traces(ctx, q, after, n+1)
 	if err != nil {
 		return TracePage{}, err
 	}
@@ -104,11 +104,11 @@ func (s *Service) Trace(ctx context.Context, a Actor, orgID, projectID control.I
 	if traceID == "" {
 		return TraceDetail{}, notFound("trace")
 	}
-	spans, err := s.signals.TraceSpans(ctx, orgID, projectID, traceID)
+	spans, err := s.sig(a).TraceSpans(ctx, orgID, projectID, traceID)
 	if err != nil {
 		return TraceDetail{}, err
 	}
-	errs, err := s.telemetry.Events(ctx, telemetry.Query{OrgID: orgID, ProjectID: projectID, TraceID: traceID, ErrorsOnly: true}, nil, maxTraceErrors)
+	errs, err := s.tel(a).Events(ctx, telemetry.Query{OrgID: orgID, ProjectID: projectID, TraceID: traceID, ErrorsOnly: true}, nil, maxTraceErrors)
 	if err != nil {
 		return TraceDetail{}, err
 	}
@@ -170,8 +170,8 @@ func round(v float64, digits int) float64 {
 
 // serviceNames maps service IDs of the project to names, keeping the order
 // of the control plane.
-func (s *Service) serviceNames(ctx context.Context, orgID, projectID control.ID, only []string) ([]control.Service, error) {
-	svcs, err := s.store.Services().ListByProject(ctx, orgID, projectID)
+func (s *Service) serviceNames(ctx context.Context, a Actor, orgID, projectID control.ID, only []string) ([]control.Service, error) {
+	svcs, err := s.ctl(a).Services().ListByProject(ctx, orgID, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -185,12 +185,12 @@ func (s *Service) Metrics(ctx context.Context, a Actor, orgID, projectID control
 	}
 	b := bucketing(r, 60)
 	m := Metrics{Start: b.Start, BucketMs: b.Width.Milliseconds(), Buckets: b.Count}
-	svcs, err := s.serviceNames(ctx, orgID, projectID, sc.ServiceIDs)
+	svcs, err := s.serviceNames(ctx, a, orgID, projectID, sc.ServiceIDs)
 	if err != nil {
 		return m, err
 	}
 
-	stats, err := s.signals.SpanStats(ctx, telemetry.SpanQuery{
+	stats, err := s.sig(a).SpanStats(ctx, telemetry.SpanQuery{
 		OrgID: orgID, ProjectID: projectID, From: r.From, To: r.To, ServiceIDs: sc.ServiceIDs, Environments: sc.Environments, EntryOnly: true,
 	}, b, telemetry.GroupService)
 	if err != nil {
@@ -230,7 +230,7 @@ func (s *Service) Metrics(ctx context.Context, a Actor, orgID, projectID control
 	}
 
 	mq := telemetry.MetricQuery{OrgID: orgID, ProjectID: projectID, From: r.From, To: r.To, ServiceIDs: sc.ServiceIDs, Environments: sc.Environments}
-	names, err := s.signals.MetricNames(ctx, mq)
+	names, err := s.sig(a).MetricNames(ctx, mq)
 	if err != nil {
 		return m, err
 	}
@@ -245,7 +245,7 @@ func (s *Service) Metrics(ctx context.Context, a Actor, orgID, projectID control
 	series := func(name string, value func(telemetry.MetricBucket) float64) (map[string][]float64, error) {
 		q := mq
 		q.Names = []string{name}
-		raw, err := s.signals.MetricSeries(ctx, q, b, telemetry.GroupService)
+		raw, err := s.sig(a).MetricSeries(ctx, q, b, telemetry.GroupService)
 		if err != nil {
 			return nil, err
 		}
@@ -332,10 +332,10 @@ func (s *Service) Metrics(ctx context.Context, a Actor, orgID, projectID control
 }
 
 // requestTotals fills the request figures of t from entry spans.
-func (s *Service) requestTotals(ctx context.Context, q telemetry.Query, t *OverviewTotals) error {
+func (s *Service) requestTotals(ctx context.Context, a Actor, q telemetry.Query, t *OverviewTotals) error {
 	sq := telemetry.SpanQuery{OrgID: q.OrgID, ProjectID: q.ProjectID, From: q.From, To: q.To, ServiceIDs: q.ServiceIDs, Environments: q.Environments, EntryOnly: true}
 	whole := telemetry.Bucketing{Start: q.From, Width: max(q.To.Sub(q.From), time.Nanosecond), Count: 1}
-	stats, err := s.signals.SpanStats(ctx, sq, whole, telemetry.GroupNone)
+	stats, err := s.sig(a).SpanStats(ctx, sq, whole, telemetry.GroupNone)
 	if err != nil {
 		return err
 	}
@@ -347,6 +347,6 @@ func (s *Service) requestTotals(ctx context.Context, q telemetry.Query, t *Overv
 	}
 	// A trace is counted by its root span.
 	sq.EntryOnly, sq.RootOnly = false, true
-	t.Traces, err = s.signals.CountSpans(ctx, sq)
+	t.Traces, err = s.sig(a).CountSpans(ctx, sq)
 	return err
 }

@@ -7,10 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ObserveFlow/observeflow-server/internal/config"
 	omail "github.com/ObserveFlow/observeflow-server/internal/mail"
 	"github.com/ObserveFlow/observeflow-server/internal/password"
 	"github.com/ObserveFlow/observeflow-server/internal/setup"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/platform"
 )
 
 const (
@@ -22,34 +24,58 @@ const (
 
 // SystemStatus is what an anonymous visitor may know about the installation.
 type SystemStatus struct {
-	Initialized   bool
-	PublicSignup  bool
-	EmailDelivery bool
-	Version       string
+	Initialized        bool
+	PublicSignup       bool
+	EmailDelivery      bool
+	Version            string
+	SignupMode         string
+	OwnerSignupAllowed bool
+	MultiOwner         bool
 }
 
 func (s *Service) Status(ctx context.Context) (SystemStatus, error) {
+	st := SystemStatus{
+		EmailDelivery: s.mailer.Delivers(),
+		Version:       s.version,
+		SignupMode:    s.signupMode,
+		MultiOwner:    s.multiOwner,
+	}
+	if s.multiOwner && s.platform != nil {
+		n, err := s.platform.Owners().Count(ctx)
+		if err != nil {
+			return SystemStatus{}, err
+		}
+		st.Initialized = n > 0
+		st.OwnerSignupAllowed = s.signupMode == config.SignupMultiple || n == 0
+		// PublicSignup is per-owner; anonymous status only reflects owner signup.
+		st.PublicSignup = false
+		return st, nil
+	}
 	inst, err := s.store.Installation().Get(ctx)
 	if err != nil {
 		return SystemStatus{}, err
 	}
-	return SystemStatus{Initialized: inst.Initialized(), PublicSignup: inst.PublicSignup, EmailDelivery: s.mailer.Delivers(), Version: s.version}, nil
+	st.Initialized = inst.Initialized()
+	st.PublicSignup = inst.PublicSignup
+	st.OwnerSignupAllowed = !inst.Initialized()
+	return st, nil
 }
 
 // SessionView is the signed-in user with their organizations.
 type SessionView struct {
 	User        control.User
 	Memberships []control.MembershipWithOrg
+	OwnerID     control.ID `json:"owner_id,omitempty"`
 }
 
-func (s *Service) view(ctx context.Context, u control.User) (SessionView, error) {
-	ms, err := s.store.Members().ListByUser(ctx, u.ID)
-	return SessionView{User: u, Memberships: ms}, err
+func (s *Service) view(ctx context.Context, st control.Store, u control.User, ownerID control.ID) (SessionView, error) {
+	ms, err := st.Members().ListByUser(ctx, u.ID)
+	return SessionView{User: u, Memberships: ms, OwnerID: ownerID}, err
 }
 
 // Me returns the caller's session view.
 func (s *Service) Me(ctx context.Context, a Actor) (SessionView, error) {
-	return s.view(ctx, a.User)
+	return s.view(ctx, s.ctl(a), a.User, a.OwnerID)
 }
 
 // startSession creates a session for u and returns its token, which only the
@@ -57,10 +83,16 @@ func (s *Service) Me(ctx context.Context, a Actor) (SessionView, error) {
 func (s *Service) startSession(ctx context.Context, u control.User, r Request) (string, error) {
 	token, hash := newToken()
 	now := s.now()
-	err := s.store.Sessions().Create(ctx, control.Session{
+	sess := control.Session{
 		TokenHash: hash, UserID: u.ID, CreatedAt: now, LastSeenAt: now,
 		ExpiresAt: s.sessionExpiry(now, now), IP: r.IP, UserAgent: truncate(r.UserAgent, 300),
-	})
+	}
+	var err error
+	if s.multiOwner && s.platform != nil {
+		err = s.platform.Sessions().Create(ctx, sess)
+	} else {
+		err = s.store.Sessions().Create(ctx, sess)
+	}
 	return token, err
 }
 
@@ -82,6 +114,9 @@ func (s *Service) ResolveSession(ctx context.Context, token string, r Request) (
 	}
 	hash := hashToken(token)
 	now := s.now()
+	if s.multiOwner && s.platform != nil {
+		return s.resolvePlatformSession(ctx, hash, now, r)
+	}
 	ss, err := s.store.Sessions().Get(ctx, hash, now)
 	if errors.Is(err, control.ErrNotFound) {
 		return Actor{}, errUnauthenticated
@@ -107,9 +142,42 @@ func (s *Service) ResolveSession(ctx context.Context, token string, r Request) (
 	return Actor{Request: r, User: u, SessionHash: hash}, nil
 }
 
-// Setup creates the first administrator and signs them in.
+func (s *Service) resolvePlatformSession(ctx context.Context, hash string, now time.Time, r Request) (Actor, error) {
+	ss, err := s.platform.Sessions().Get(ctx, hash, now)
+	if errors.Is(err, control.ErrNotFound) {
+		return Actor{}, errUnauthenticated
+	}
+	if err != nil {
+		return Actor{}, err
+	}
+	pu, err := s.platform.Users().Get(ctx, ss.UserID)
+	if errors.Is(err, control.ErrNotFound) || (err == nil && !pu.DisabledAt.IsZero()) {
+		_ = s.platform.Sessions().Delete(ctx, hash)
+		return Actor{}, errUnauthenticated
+	}
+	if err != nil {
+		return Actor{}, err
+	}
+	if now.Sub(ss.LastSeenAt) >= sessionTouchEvery {
+		if exp := s.sessionExpiry(ss.CreatedAt, now); exp.After(now) {
+			if err := s.platform.Sessions().Touch(ctx, hash, now, exp); err != nil {
+				s.logger.Warn("recording session activity failed", "error", err)
+			}
+		}
+	}
+	a := Actor{Request: r, User: pu.ToControl(), SessionHash: hash, OwnerID: pu.OwnerID}
+	if err := s.bindOwner(ctx, &a, pu.OwnerID); err != nil {
+		return Actor{}, err
+	}
+	return a, nil
+}
+
+// Setup creates the first administrator (or a new owner installation) and signs them in.
 func (s *Service) Setup(ctx context.Context, r Request, in setup.Admin) (SessionView, string, error) {
 	in.IP = r.IP
+	if s.multiOwner && s.platform != nil {
+		return s.setupOwner(ctx, r, in)
+	}
 	res, err := setup.BootstrapAdmin(ctx, s.store, in, s.now())
 	if err != nil {
 		return SessionView{}, "", setupError(err)
@@ -118,7 +186,94 @@ func (s *Service) Setup(ctx context.Context, r Request, in setup.Admin) (Session
 	if err != nil {
 		return SessionView{}, "", err
 	}
-	v, err := s.view(ctx, res.User)
+	v, err := s.view(ctx, s.store, res.User, "")
+	return v, token, err
+}
+
+func (s *Service) setupOwner(ctx context.Context, r Request, in setup.Admin) (SessionView, string, error) {
+	if err := setup.ValidateAdmin(in); err != nil {
+		return SessionView{}, "", setupError(err)
+	}
+	n, err := s.platform.Owners().Count(ctx)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	if s.signupMode == config.SignupSingle && n > 0 {
+		return SessionView{}, "", conflict("already_initialized", setup.ErrAlreadyInitialized.Error(), nil)
+	}
+	email := control.NormalizeEmail(in.Email)
+	if _, err := s.platform.Users().GetByEmail(ctx, email); err == nil {
+		return SessionView{}, "", invalid("check the highlighted fields", map[string]string{"email": "an account with this email already exists"})
+	} else if !errors.Is(err, control.ErrNotFound) {
+		return SessionView{}, "", err
+	}
+	hash, err := s.hashPassword(ctx, in.Password)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	now := s.now()
+	userID := control.NewID()
+	// Resolve the permanent DB name before writing platform rows so a failed
+	// provision cannot leave the email reserved with no usable installation.
+	dbName := s.owners.ConfigOwnerDatabaseName(userID)
+	ctl, _, err := s.owners.Provision(ctx, userID, dbName)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	owner := platform.User{
+		ID: userID, Email: email, Name: strings.TrimSpace(in.Name),
+		PasswordHash: hash, OwnerID: userID, EmailVerifiedAt: now, CreatedAt: now,
+	}
+	inst := platform.OwnerInstallation{
+		OwnerUserID: userID, DatabaseName: dbName, CreatedAt: now, Status: platform.OwnerStatusActive,
+	}
+	if err := s.platform.WithTx(ctx, func(ctx context.Context, tx platform.Store) error {
+		if err := tx.Users().Create(ctx, owner); err != nil {
+			return err
+		}
+		return tx.Owners().Create(ctx, inst)
+	}); err != nil {
+		return SessionView{}, "", err
+	}
+	// Bootstrap the owner DB with the same user ID as the platform identity.
+	user := control.User{
+		ID: userID, Email: email, Name: owner.Name, PasswordHash: hash,
+		EmailVerifiedAt: now, CreatedAt: now,
+	}
+	orgName := strings.TrimSpace(in.OrgName)
+	var org control.Organization
+	err = ctl.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+		if err := tx.Installation().MarkInitialized(ctx, now); err != nil {
+			return err
+		}
+		if err := tx.Users().Create(ctx, user); err != nil {
+			return err
+		}
+		org = control.Organization{
+			ID: control.NewID(), Name: orgName, Slug: control.Slugify(orgName), CreatedAt: now,
+			Settings: control.OrgSettings{RequireEmailVerification: true, DefaultMemberRole: control.RoleMember},
+		}
+		if err := tx.Organizations().Create(ctx, org); err != nil {
+			return err
+		}
+		if err := tx.Members().Add(ctx, control.Membership{
+			ID: control.NewID(), OrgID: org.ID, UserID: userID, Role: control.RoleOwner, JoinedAt: now,
+		}); err != nil {
+			return err
+		}
+		return tx.Audit().Append(ctx, control.AuditEntry{
+			ID: control.NewID(), OrgID: org.ID, ActorID: userID, ActorName: user.Name,
+			Action: "instance.initialized", TargetType: "user", TargetID: userID, TargetLabel: user.Email, IP: in.IP, CreatedAt: now,
+		})
+	})
+	if err != nil {
+		return SessionView{}, "", setupError(err)
+	}
+	token, err := s.startSession(ctx, user, r)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	v, err := s.view(ctx, ctl, user, userID)
 	return v, token, err
 }
 
@@ -178,6 +333,9 @@ func (s *Service) Signup(ctx context.Context, r Request, name, email, pw, invita
 	if err != nil {
 		return SessionView{}, "", err
 	}
+	if s.multiOwner && s.platform != nil {
+		return s.signupMultiOwner(ctx, r, name, email, pw, invitationToken)
+	}
 	inst, err := s.store.Installation().Get(ctx)
 	if err != nil {
 		return SessionView{}, "", err
@@ -187,7 +345,7 @@ func (s *Service) Signup(ctx context.Context, r Request, name, email, pw, invita
 	}
 	var inv control.Invitation
 	if invitationToken != "" {
-		inv, err = s.pendingInvitation(ctx, invitationToken)
+		inv, err = s.pendingInvitation(ctx, s.store, invitationToken)
 		if err != nil {
 			return SessionView{}, "", err
 		}
@@ -230,7 +388,62 @@ func (s *Service) Signup(ctx context.Context, r Request, name, email, pw, invita
 	if err != nil {
 		return SessionView{}, "", err
 	}
-	v, err := s.view(ctx, u)
+	v, err := s.view(ctx, s.store, u, "")
+	return v, token, err
+}
+
+func (s *Service) signupMultiOwner(ctx context.Context, r Request, name, email, pw, invitationToken string) (SessionView, string, error) {
+	if invitationToken == "" {
+		// Open public signup without invitation is not supported across owners;
+		// use /setup for a new owner installation.
+		return SessionView{}, "", forbidden("signup_disabled", "sign-up is by invitation only; owners register through setup")
+	}
+	st, err := s.resolveInvitationStore(ctx, invitationToken)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	inv, err := s.pendingInvitation(ctx, st, invitationToken)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	if inv.Email != email {
+		return SessionView{}, "", field("email", "use the email address the invitation was sent to")
+	}
+	route, err := s.platform.InvitationRoutes().GetByHash(ctx, hashToken(invitationToken))
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	if _, err := s.platform.Users().GetByEmail(ctx, email); err == nil {
+		return SessionView{}, "", conflict("conflict", "an account with this email already exists", map[string]string{"email": "already registered; sign in instead"})
+	} else if !errors.Is(err, control.ErrNotFound) {
+		return SessionView{}, "", err
+	}
+	hash, err := s.hashPassword(ctx, pw)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	now := s.now()
+	userID := control.NewID()
+	u := control.User{ID: userID, Email: email, Name: name, PasswordHash: hash, EmailVerifiedAt: now, CreatedAt: now}
+	pu := platform.FromControl(u, route.OwnerID)
+	if err := s.platform.Users().Create(ctx, pu); err != nil {
+		return SessionView{}, "", err
+	}
+	err = st.WithTx(ctx, func(ctx context.Context, tx control.Store) error {
+		if err := tx.Users().Create(ctx, u); err != nil {
+			return err
+		}
+		return s.joinWithInvitation(ctx, tx, Actor{Request: r, User: u, OwnerID: route.OwnerID}, inv)
+	})
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	_ = s.platform.InvitationRoutes().DeleteByHash(ctx, hashToken(invitationToken))
+	token, err := s.startSession(ctx, u, r)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	v, err := s.view(ctx, st, u, route.OwnerID)
 	return v, token, err
 }
 
@@ -239,6 +452,9 @@ var errBadCredentials = &Error{Kind: KindUnauthenticated, Code: "invalid_credent
 // Login checks the password and starts a session. Every failure gives the
 // same error, after about the same time.
 func (s *Service) Login(ctx context.Context, r Request, email, pw string) (SessionView, string, error) {
+	if s.multiOwner && s.platform != nil {
+		return s.loginPlatform(ctx, r, email, pw)
+	}
 	u, err := s.store.Users().GetByEmail(ctx, email)
 	if err != nil && !errors.Is(err, control.ErrNotFound) {
 		return SessionView{}, "", err
@@ -268,11 +484,53 @@ func (s *Service) Login(ctx context.Context, r Request, email, pw string) (Sessi
 	if err != nil {
 		return SessionView{}, "", err
 	}
-	v, err := s.view(ctx, u)
+	v, err := s.view(ctx, s.store, u, "")
+	return v, token, err
+}
+
+func (s *Service) loginPlatform(ctx context.Context, r Request, email, pw string) (SessionView, string, error) {
+	pu, err := s.platform.Users().GetByEmail(ctx, email)
+	var u control.User
+	hash := s.dummyHash
+	if err == nil {
+		u = pu.ToControl()
+		hash = u.PasswordHash
+	} else if !errors.Is(err, control.ErrNotFound) {
+		return SessionView{}, "", err
+	}
+	ok, verr := s.verifyPassword(ctx, hash, pw)
+	if verr != nil {
+		var e *Error
+		if errors.As(verr, &e) {
+			return SessionView{}, "", verr
+		}
+		s.logger.Error("stored password hash is unreadable", "user_id", u.ID, "error", verr)
+		return SessionView{}, "", errBadCredentials
+	}
+	if err != nil || !ok || !u.DisabledAt.IsZero() {
+		return SessionView{}, "", errBadCredentials
+	}
+	if password.NeedsRehash(u.PasswordHash) {
+		if h, err := s.hashPassword(ctx, pw); err == nil {
+			_, _ = s.platform.Users().Update(ctx, u.ID, platform.UserUpdate{PasswordHash: &h})
+		}
+	}
+	token, err := s.startSession(ctx, u, r)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	st, err := s.owners.Control(ctx, pu.OwnerID)
+	if err != nil {
+		return SessionView{}, "", err
+	}
+	v, err := s.view(ctx, st, u, pu.OwnerID)
 	return v, token, err
 }
 
 func (s *Service) Logout(ctx context.Context, a Actor) error {
+	if s.multiOwner && s.platform != nil {
+		return s.platform.Sessions().Delete(ctx, a.SessionHash)
+	}
 	return s.store.Sessions().Delete(ctx, a.SessionHash)
 }
 
@@ -281,11 +539,19 @@ func (s *Service) UpdateProfile(ctx context.Context, a Actor, name string) (Sess
 	if name == "" || runes(name) > 100 {
 		return SessionView{}, field("name", "enter your name (at most 100 characters)")
 	}
+	if s.multiOwner && s.platform != nil {
+		pu, err := s.platform.Users().Update(ctx, a.User.ID, platform.UserUpdate{Name: &name})
+		if err != nil {
+			return SessionView{}, err
+		}
+		_, _ = s.ctl(a).Users().Update(ctx, a.User.ID, control.UserUpdate{Name: &name})
+		return s.view(ctx, s.ctl(a), pu.ToControl(), a.OwnerID)
+	}
 	u, err := s.store.Users().Update(ctx, a.User.ID, control.UserUpdate{Name: &name})
 	if err != nil {
 		return SessionView{}, err
 	}
-	return s.view(ctx, u)
+	return s.view(ctx, s.store, u, "")
 }
 
 // ChangePassword replaces the password and signs out the user's other sessions.
@@ -304,6 +570,16 @@ func (s *Service) ChangePassword(ctx context.Context, a Actor, current, next str
 	if err != nil {
 		return err
 	}
+	if s.multiOwner && s.platform != nil {
+		if _, err := s.platform.Users().Update(ctx, a.User.ID, platform.UserUpdate{PasswordHash: &hash}); err != nil {
+			return err
+		}
+		if err := s.platform.Sessions().DeleteByUser(ctx, a.User.ID, a.SessionHash); err != nil {
+			return err
+		}
+		s.send(ctx, omail.PasswordChanged(a.User.Email, a.User.Name))
+		return nil
+	}
 	if _, err := s.store.Users().Update(ctx, a.User.ID, control.UserUpdate{PasswordHash: &hash}); err != nil {
 		return err
 	}
@@ -319,23 +595,54 @@ var errBadToken = &Error{Kind: KindInvalid, Code: "invalid_token", Message: "thi
 func (s *Service) sendVerification(ctx context.Context, r Request, u control.User) {
 	token, hash := newToken()
 	now := s.now()
-	_ = s.store.Tokens().DeleteByUser(ctx, u.ID, control.TokenVerifyEmail)
-	if err := s.store.Tokens().Create(ctx, control.Token{Hash: hash, Kind: control.TokenVerifyEmail, UserID: u.ID, CreatedAt: now, ExpiresAt: now.Add(verifyTokenTTL)}); err != nil {
-		s.logger.Warn("creating a verification token failed", "error", err)
-		return
+	if s.multiOwner && s.platform != nil {
+		_ = s.platform.Tokens().DeleteByUser(ctx, u.ID, control.TokenVerifyEmail)
+		if err := s.platform.Tokens().Create(ctx, control.Token{Hash: hash, Kind: control.TokenVerifyEmail, UserID: u.ID, CreatedAt: now, ExpiresAt: now.Add(verifyTokenTTL)}); err != nil {
+			s.logger.Warn("creating a verification token failed", "error", err)
+			return
+		}
+	} else {
+		_ = s.store.Tokens().DeleteByUser(ctx, u.ID, control.TokenVerifyEmail)
+		if err := s.store.Tokens().Create(ctx, control.Token{Hash: hash, Kind: control.TokenVerifyEmail, UserID: u.ID, CreatedAt: now, ExpiresAt: now.Add(verifyTokenTTL)}); err != nil {
+			s.logger.Warn("creating a verification token failed", "error", err)
+			return
+		}
 	}
 	s.send(ctx, omail.VerifyEmail(u.Email, u.Name, s.link(r, "/verify-email", token)))
 }
 
 func (s *Service) VerifyEmail(ctx context.Context, token string) error {
-	t, err := s.store.Tokens().Consume(ctx, hashToken(token), control.TokenVerifyEmail, s.now())
+	now := s.now()
+	if s.multiOwner && s.platform != nil {
+		t, err := s.platform.Tokens().Consume(ctx, hashToken(token), control.TokenVerifyEmail, now)
+		if errors.Is(err, control.ErrNotFound) {
+			return errBadToken
+		}
+		if err != nil {
+			return err
+		}
+		_, err = s.platform.Users().Update(ctx, t.UserID, platform.UserUpdate{EmailVerifiedAt: &now})
+		if err != nil {
+			return err
+		}
+		pu, err := s.platform.Users().Get(ctx, t.UserID)
+		if err != nil {
+			return err
+		}
+		st, err := s.owners.Control(ctx, pu.OwnerID)
+		if err != nil {
+			return err
+		}
+		_, err = st.Users().Update(ctx, t.UserID, control.UserUpdate{EmailVerifiedAt: &now})
+		return err
+	}
+	t, err := s.store.Tokens().Consume(ctx, hashToken(token), control.TokenVerifyEmail, now)
 	if errors.Is(err, control.ErrNotFound) {
 		return errBadToken
 	}
 	if err != nil {
 		return err
 	}
-	now := s.now()
 	_, err = s.store.Users().Update(ctx, t.UserID, control.UserUpdate{EmailVerifiedAt: &now})
 	return err
 }
@@ -350,7 +657,17 @@ func (s *Service) ResendVerification(ctx context.Context, a Actor) error {
 // RequestPasswordReset emails a reset link when the account exists. It never
 // says whether it does. Without SMTP, the link goes to the service log.
 func (s *Service) RequestPasswordReset(ctx context.Context, r Request, email string) error {
-	u, err := s.store.Users().GetByEmail(ctx, email)
+	var u control.User
+	var err error
+	if s.multiOwner && s.platform != nil {
+		pu, perr := s.platform.Users().GetByEmail(ctx, email)
+		err = perr
+		if err == nil {
+			u = pu.ToControl()
+		}
+	} else {
+		u, err = s.store.Users().GetByEmail(ctx, email)
+	}
 	if errors.Is(err, control.ErrNotFound) || (err == nil && !u.DisabledAt.IsZero()) {
 		return nil
 	}
@@ -359,9 +676,17 @@ func (s *Service) RequestPasswordReset(ctx context.Context, r Request, email str
 	}
 	token, hash := newToken()
 	now := s.now()
-	_ = s.store.Tokens().DeleteByUser(ctx, u.ID, control.TokenResetPassword)
-	if err := s.store.Tokens().Create(ctx, control.Token{Hash: hash, Kind: control.TokenResetPassword, UserID: u.ID, CreatedAt: now, ExpiresAt: now.Add(resetTokenTTL)}); err != nil {
-		return err
+	tok := control.Token{Hash: hash, Kind: control.TokenResetPassword, UserID: u.ID, CreatedAt: now, ExpiresAt: now.Add(resetTokenTTL)}
+	if s.multiOwner && s.platform != nil {
+		_ = s.platform.Tokens().DeleteByUser(ctx, u.ID, control.TokenResetPassword)
+		if err := s.platform.Tokens().Create(ctx, tok); err != nil {
+			return err
+		}
+	} else {
+		_ = s.store.Tokens().DeleteByUser(ctx, u.ID, control.TokenResetPassword)
+		if err := s.store.Tokens().Create(ctx, tok); err != nil {
+			return err
+		}
 	}
 	s.send(ctx, omail.ResetPassword(u.Email, u.Name, s.link(r, "/reset-password", token)))
 	return nil
@@ -372,7 +697,14 @@ func (s *Service) CompletePasswordReset(ctx context.Context, token, pw string) e
 	if err := password.Check(pw); err != nil {
 		return field("password", err.Error())
 	}
-	t, err := s.store.Tokens().Consume(ctx, hashToken(token), control.TokenResetPassword, s.now())
+	now := s.now()
+	var t control.Token
+	var err error
+	if s.multiOwner && s.platform != nil {
+		t, err = s.platform.Tokens().Consume(ctx, hashToken(token), control.TokenResetPassword, now)
+	} else {
+		t, err = s.store.Tokens().Consume(ctx, hashToken(token), control.TokenResetPassword, now)
+	}
 	if errors.Is(err, control.ErrNotFound) {
 		return errBadToken
 	}
@@ -382,6 +714,17 @@ func (s *Service) CompletePasswordReset(ctx context.Context, token, pw string) e
 	hash, err := s.hashPassword(ctx, pw)
 	if err != nil {
 		return err
+	}
+	if s.multiOwner && s.platform != nil {
+		pu, err := s.platform.Users().Update(ctx, t.UserID, platform.UserUpdate{PasswordHash: &hash})
+		if err != nil {
+			return err
+		}
+		if err := s.platform.Sessions().DeleteByUser(ctx, pu.ID, ""); err != nil {
+			return err
+		}
+		s.send(ctx, omail.PasswordChanged(pu.Email, pu.Name))
+		return nil
 	}
 	u, err := s.store.Users().Update(ctx, t.UserID, control.UserUpdate{PasswordHash: &hash})
 	if err != nil {
@@ -408,7 +751,13 @@ type SessionInfo struct {
 const handleLen = 16
 
 func (s *Service) ListSessions(ctx context.Context, a Actor) ([]SessionInfo, error) {
-	list, err := s.store.Sessions().ListByUser(ctx, a.User.ID, s.now())
+	var list []control.Session
+	var err error
+	if s.multiOwner && s.platform != nil {
+		list, err = s.platform.Sessions().ListByUser(ctx, a.User.ID, s.now())
+	} else {
+		list, err = s.store.Sessions().ListByUser(ctx, a.User.ID, s.now())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -423,12 +772,21 @@ func (s *Service) RevokeSession(ctx context.Context, a Actor, handle string) err
 	if len(handle) != handleLen {
 		return notFound("session")
 	}
-	list, err := s.store.Sessions().ListByUser(ctx, a.User.ID, s.now())
+	var list []control.Session
+	var err error
+	if s.multiOwner && s.platform != nil {
+		list, err = s.platform.Sessions().ListByUser(ctx, a.User.ID, s.now())
+	} else {
+		list, err = s.store.Sessions().ListByUser(ctx, a.User.ID, s.now())
+	}
 	if err != nil {
 		return err
 	}
 	for _, ss := range list {
 		if strings.HasPrefix(ss.TokenHash, handle) {
+			if s.multiOwner && s.platform != nil {
+				return s.platform.Sessions().Delete(ctx, ss.TokenHash)
+			}
 			return s.store.Sessions().Delete(ctx, ss.TokenHash)
 		}
 	}
@@ -438,7 +796,7 @@ func (s *Service) RevokeSession(ctx context.Context, a Actor, handle string) err
 // UpdateSystemSettings changes installation-wide settings. Any organization
 // owner counts as an installation administrator.
 func (s *Service) UpdateSystemSettings(ctx context.Context, a Actor, publicSignup bool) (SystemStatus, error) {
-	ms, err := s.store.Members().ListByUser(ctx, a.User.ID)
+	ms, err := s.ctl(a).Members().ListByUser(ctx, a.User.ID)
 	if err != nil {
 		return SystemStatus{}, err
 	}
@@ -452,10 +810,20 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, a Actor, publicSignu
 	if publicSignup && !s.mailer.Delivers() {
 		return SystemStatus{}, conflict("email_required", "configure mail.smtp first: people who sign up must verify their email address", nil)
 	}
-	if err := s.store.Installation().SetPublicSignup(ctx, publicSignup); err != nil {
+	if err := s.ctl(a).Installation().SetPublicSignup(ctx, publicSignup); err != nil {
 		return SystemStatus{}, err
 	}
-	return s.Status(ctx)
+	st, err := s.Status(ctx)
+	if err != nil {
+		return SystemStatus{}, err
+	}
+	inst, err := s.ctl(a).Installation().Get(ctx)
+	if err != nil {
+		return SystemStatus{}, err
+	}
+	st.PublicSignup = inst.PublicSignup
+	st.Initialized = true
+	return st, nil
 }
 
 func truncate(s string, n int) string {

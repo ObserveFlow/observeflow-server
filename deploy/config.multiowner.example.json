@@ -1,0 +1,55 @@
+{
+  "environment": "production",
+  "server": {
+    "listen_address": ":8443",
+    "tls": {
+      "cert_file": "/etc/observeflow/tls/server.crt",
+      "key_file": "/etc/observeflow/tls/server.key"
+    }
+  },
+  "signup": {
+    "mode": "single"
+  },
+  "storage": {
+    "platform": {
+      "type": "mongodb",
+      "mongodb": {
+        "uri": "mongodb://observeflow:CHANGE-ME@127.0.0.1:27017/?replicaSet=rs0&authSource=observeflow",
+        "database": "observeflow_platform",
+        "write_concern": "majority"
+      }
+    },
+    "telemetry": {
+      "type": "mongodb",
+      "mongodb": {
+        "uri": "mongodb://observeflow:CHANGE-ME@127.0.0.1:27017/?replicaSet=rs0&authSource=observeflow",
+        "database_template": "{owner_id}",
+        "collection": "events",
+        "spans_collection": "spans",
+        "metrics_collection": "metrics",
+        "write_concern": "majority"
+      },
+      "retention_days": {
+        "error": 90,
+        "warning": 90,
+        "info": 14,
+        "spans": 7,
+        "metrics": 30
+      }
+    },
+    "control": {
+      "type": "mongodb",
+      "mongodb": {
+        "database_template": "{owner_id}",
+        "write_concern": "majority"
+      }
+    }
+  },
+  "management": {
+    "public_url": "https://observeflow.example.com",
+    "ui_dir": "/usr/share/observeflow/ui"
+  },
+  "log": {
+    "level": "info"
+  }
+}

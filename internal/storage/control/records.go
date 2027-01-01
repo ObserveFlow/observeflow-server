@@ -269,6 +269,8 @@ type KeyScope struct {
 	ProjectID     ID
 	ServiceID     ID
 	EnvironmentID ID
+	// OwnerID is set in multi-owner mode to select the owner database.
+	OwnerID ID
 	// Project, Service and Environment are names (slugs), which events store
 	// next to the IDs so they stay readable.
 	Project     string

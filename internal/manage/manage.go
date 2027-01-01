@@ -24,6 +24,8 @@ import (
 	"github.com/ObserveFlow/observeflow-server/internal/mail"
 	"github.com/ObserveFlow/observeflow-server/internal/password"
 	"github.com/ObserveFlow/observeflow-server/internal/storage/control"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/ownerdb"
+	"github.com/ObserveFlow/observeflow-server/internal/storage/platform"
 	"github.com/ObserveFlow/observeflow-server/internal/telemetry"
 )
 
@@ -116,6 +118,14 @@ type Options struct {
 	Signals SignalReader
 	// Events stores test events; nil disables them.
 	Events EventWriter
+	// Platform is the central registry in multi-owner mode.
+	Platform platform.Store
+	// Owners resolves per-owner control and telemetry stores.
+	Owners *ownerdb.Resolver
+	// MultiOwner enables platform + per-owner database routing.
+	MultiOwner bool
+	// SignupMode is config.SignupSingle or config.SignupMultiple.
+	SignupMode string
 	// RecordedAlerts makes alert history and rule states come from the
 	// incidents the alert evaluator records. Without it, history is
 	// computed from telemetry when asked for, and rules always show "ok".
@@ -142,6 +152,10 @@ type Service struct {
 	telemetry  telemetry.Reader
 	signals    SignalReader
 	events     EventWriter
+	platform   platform.Store
+	owners     *ownerdb.Resolver
+	multiOwner bool
+	signupMode string
 	recorded   bool
 	httpClient *http.Client
 	mailer     mail.Mailer
@@ -178,10 +192,14 @@ func New(o Options) *Service {
 	if o.HTTPClient == nil {
 		o.HTTPClient = &http.Client{Timeout: deliveryTimeout}
 	}
+	if o.SignupMode == "" {
+		o.SignupMode = config.SignupSingle
+	}
 	dummy, _ := password.Hash("not a real password, only spends time")
 	return &Service{
 		telemetry: o.Telemetry, signals: o.Signals, events: o.Events, recorded: o.RecordedAlerts, httpClient: o.HTTPClient,
-		store: o.Store, mailer: o.Mailer, logger: o.Logger, auth: o.Auth, version: o.Version,
+		store: o.Store, platform: o.Platform, owners: o.Owners, multiOwner: o.MultiOwner, signupMode: o.SignupMode,
+		mailer: o.Mailer, logger: o.Logger, auth: o.Auth, version: o.Version,
 		publicURL: strings.TrimRight(o.PublicURL, "/"),
 		hashSem:   make(chan struct{}, o.HashConcurrency), now: func() time.Time { return o.Now().UTC() }, dummyHash: dummy,
 	}
@@ -201,6 +219,66 @@ type Actor struct {
 	Request
 	User        control.User
 	SessionHash string
+	// OwnerID is the installation this user belongs to (multi-owner mode).
+	OwnerID control.ID
+	// store and telemetry are the owner-scoped backends when multi-owner is on.
+	store     control.Store
+	telemetry telemetry.Reader
+	signals   SignalReader
+	events    EventWriter
+}
+
+// ctl returns the control store for this actor (owner-scoped when set).
+func (s *Service) ctl(a Actor) control.Store {
+	if a.store != nil {
+		return a.store
+	}
+	return s.store
+}
+
+// tel returns the event reader for this actor.
+func (s *Service) tel(a Actor) telemetry.Reader {
+	if a.telemetry != nil {
+		return a.telemetry
+	}
+	return s.telemetry
+}
+
+// sig returns the signal reader for this actor.
+func (s *Service) sig(a Actor) SignalReader {
+	if a.signals != nil {
+		return a.signals
+	}
+	return s.signals
+}
+
+// evw returns the event writer for this actor.
+func (s *Service) evw(a Actor) EventWriter {
+	if a.events != nil {
+		return a.events
+	}
+	return s.events
+}
+
+// bindOwner loads owner-scoped stores onto the actor.
+func (s *Service) bindOwner(ctx context.Context, a *Actor, ownerID control.ID) error {
+	if !s.multiOwner || s.owners == nil || ownerID == "" {
+		return nil
+	}
+	st, err := s.owners.Control(ctx, ownerID)
+	if err != nil {
+		return err
+	}
+	tel, err := s.owners.Telemetry(ctx, ownerID)
+	if err != nil {
+		return err
+	}
+	a.OwnerID = ownerID
+	a.store = st
+	a.telemetry = tel
+	a.signals = tel
+	a.events = tel
+	return nil
 }
 
 func (s *Service) link(r Request, path string, token string) string {
@@ -290,11 +368,12 @@ type access struct {
 // member checks that a belongs to orgID with at least min. A non-member gets
 // "not found", never "forbidden", so organizations stay invisible to outsiders.
 func (s *Service) member(ctx context.Context, a Actor, orgID control.ID, min control.Role) (access, error) {
-	org, err := s.store.Organizations().Get(ctx, orgID)
+	st := s.ctl(a)
+	org, err := st.Organizations().Get(ctx, orgID)
 	if err != nil {
 		return access{}, fromStore(err, "organization", nil)
 	}
-	m, err := s.store.Members().Get(ctx, orgID, a.User.ID)
+	m, err := st.Members().Get(ctx, orgID, a.User.ID)
 	if err != nil {
 		return access{}, fromStore(err, "organization", nil)
 	}
@@ -313,7 +392,7 @@ func (s *Service) project(ctx context.Context, a Actor, orgID, projectID control
 	if err != nil {
 		return acc, control.Project{}, err
 	}
-	p, err := s.store.Projects().Get(ctx, orgID, projectID)
+	p, err := s.ctl(a).Projects().Get(ctx, orgID, projectID)
 	return acc, p, fromStore(err, "project", nil)
 }
 
@@ -323,7 +402,7 @@ func (s *Service) service(ctx context.Context, a Actor, orgID, projectID, servic
 	if err != nil {
 		return acc, control.Service{}, err
 	}
-	svc, err := s.store.Services().Get(ctx, orgID, serviceID)
+	svc, err := s.ctl(a).Services().Get(ctx, orgID, serviceID)
 	if err == nil && svc.ProjectID != projectID {
 		err = control.ErrNotFound
 	}

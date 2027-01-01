@@ -45,15 +45,22 @@ func sp(s string) *string {
 }
 
 type SystemStatus struct {
-	Initialized   bool   `json:"initialized"`
-	PublicSignup  bool   `json:"public_signup"`
-	EmailDelivery bool   `json:"email_delivery"`
-	Version       string `json:"version"`
-	Mode          string `json:"mode"`
+	Initialized        bool   `json:"initialized"`
+	PublicSignup       bool   `json:"public_signup"`
+	EmailDelivery      bool   `json:"email_delivery"`
+	Version            string `json:"version"`
+	Mode               string `json:"mode"`
+	SignupMode         string `json:"signup_mode,omitempty"`
+	OwnerSignupAllowed bool   `json:"owner_signup_allowed"`
+	MultiOwner         bool   `json:"multi_owner"`
 }
 
 func statusView(s manage.SystemStatus) SystemStatus {
-	return SystemStatus{Initialized: s.Initialized, PublicSignup: s.PublicSignup, EmailDelivery: s.EmailDelivery, Version: s.Version, Mode: "http"}
+	return SystemStatus{
+		Initialized: s.Initialized, PublicSignup: s.PublicSignup, EmailDelivery: s.EmailDelivery,
+		Version: s.Version, Mode: "http", SignupMode: s.SignupMode,
+		OwnerSignupAllowed: s.OwnerSignupAllowed, MultiOwner: s.MultiOwner,
+	}
 }
 
 type User struct {
