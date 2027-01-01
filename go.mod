@@ -16,10 +16,6 @@ require (
 	google.golang.org/protobuf v1.36.12
 )
 
-replace (
-	github.com/ObserveFlow/observeflow-go => ../observeflow-go
-	github.com/ObserveFlow/observeflow-proto => ../observeflow-proto
-)
 
 require (
 	connectrpc.com/connect/v2 v2.0.2 // indirect
